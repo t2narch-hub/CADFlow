@@ -253,3 +253,38 @@ def find_nearest_snap_point(
             best_d2 = d2
             best_pt = (px, py)
     return best_pt
+
+
+class SpatialSnapIndex:
+    """Fast 2D spatial hash grid for O(1) Osnap lookup during 60fps mouse movement."""
+
+    def __init__(self, points: Sequence[Point2D], cell_size: float = 16.0) -> None:
+        self._cell = max(cell_size, 1.0)
+        self._grid: Dict[Tuple[int, int], List[Point2D]] = {}
+        inv = 1.0 / self._cell
+        for px, py in points:
+            key = (int(math.floor(px * inv)), int(math.floor(py * inv)))
+            self._grid.setdefault(key, []).append((px, py))
+
+    def find_nearest(self, target_pt: Point2D, max_radius: float) -> Optional[Point2D]:
+        tx, ty = target_pt
+        inv = 1.0 / self._cell
+        span = int(math.ceil(max_radius * inv))
+        cx = int(math.floor(tx * inv))
+        cy = int(math.floor(ty * inv))
+
+        best_pt: Optional[Point2D] = None
+        best_d2 = max_radius * max_radius
+        for gx in range(cx - span, cx + span + 1):
+            for gy in range(cy - span, cy + span + 1):
+                bucket = self._grid.get((gx, gy))
+                if not bucket:
+                    continue
+                for px, py in bucket:
+                    dx = px - tx
+                    dy = py - ty
+                    d2 = dx * dx + dy * dy
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_pt = (px, py)
+        return best_pt

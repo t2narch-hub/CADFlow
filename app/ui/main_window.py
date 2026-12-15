@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent
+from PySide6.QtGui import (
+    QCloseEvent,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -74,6 +81,10 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._apply_theme()
         self._retranslate()
+
+        # Global Escape shortcut cancels Pick 2 Points immediately regardless of focus
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.activated.connect(self._on_escape_pressed)
 
         if initial_pdfs:
             self.load_pdf_paths(initial_pdfs)
@@ -538,6 +549,10 @@ class MainWindow(QMainWindow):
         else:
             self.inspector.set_pick_active(True)
             self.canvas.start_pick_mode()
+
+    def _on_escape_pressed(self) -> None:
+        if self.canvas.is_pick_active() or self.inspector.btn_pick2.property("active"):
+            self._cancel_pick_mode()
 
     def _cancel_pick_mode(self) -> None:
         self.canvas.cancel_pick_mode()

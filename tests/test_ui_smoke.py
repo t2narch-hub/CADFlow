@@ -79,7 +79,11 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     cam_after = win.canvas.get_camera_state()
     assert abs((cam_after.pan_x - cam_before.pan_x) - 60.0) < 1e-3
     assert abs((cam_after.pan_y - cam_before.pan_y) - 45.0) < 1e-3
-    win.canvas.cancel_pick_mode()
+
+    # Test Escape key cancels Pick 2 Points
+    assert win.canvas.is_pick_active() is True
+    win._on_escape_pressed()
+    assert win.canvas.is_pick_active() is False
 
     # Zoom Tab 1, switch to Tab 2, switch back -> Tab 1 camera preserved!
     win.canvas.zoom_by(1.5)

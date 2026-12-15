@@ -87,16 +87,20 @@ class PickScaleDialog(QDialog):
         layout.addWidget(self.lbl_preview)
 
         btn_row = QHBoxLayout()
-        btn_row.addStretch()
         btn_repick = QPushButton(tr(lang, "repick"))
         btn_repick.clicked.connect(self._on_repick)
+        self.btn_nearest = QPushButton("")
+        self.btn_nearest.clicked.connect(self._on_apply_nearest)
         btn_apply = QPushButton(tr(lang, "apply_scale"))
         btn_apply.setObjectName("primaryBtn")
         btn_apply.clicked.connect(self._on_apply)
         btn_row.addWidget(btn_repick)
+        btn_row.addStretch()
+        btn_row.addWidget(self.btn_nearest)
         btn_row.addWidget(btn_apply)
         layout.addLayout(btn_row)
 
+        self._nearest_std: float = 100.0
         self._update_preview()
 
     def _compute_ratio(self) -> float:
@@ -107,13 +111,21 @@ class PickScaleDialog(QDialog):
     def _update_preview(self) -> None:
         ratio = self._compute_ratio()
         nearest = min(STANDARD_SCALES, key=lambda s: abs(s - ratio))
+        self._nearest_std = nearest
         self.lbl_preview.setText(
             tr(self._lang, "calc_preview", ratio=ratio, nearest=int(nearest))
+        )
+        self.btn_nearest.setText(
+            tr(self._lang, "use_nearest_scale", nearest=int(nearest))
         )
 
     def _on_repick(self) -> None:
         self.repick_requested = True
         self.reject()
+
+    def _on_apply_nearest(self) -> None:
+        self.calculated_scale = float(self._nearest_std)
+        self.accept()
 
     def _on_apply(self) -> None:
         self.calculated_scale = round(self._compute_ratio(), 4)

@@ -444,6 +444,18 @@ def _create_metric_dxf_doc(unit: str) -> ezdxf.document.Drawing:
     # 4 = Millimeters, 6 = Meters
     doc.header["$INSUNITS"] = 6 if unit == "m" else 4
     doc.header["$MEASUREMENT"] = 1  # Metric
+    # ezdxf setup=True defaults $DIMLFAC to 100.0 (cm/m); reset to 1.0 so AutoCAD measures exact 1:1!
+    doc.header["$DIMLFAC"] = 1.0
+    doc.header["$DIMSCALE"] = 1.0
+    doc.header["$DIMSTYLE"] = "Standard"
+    for ds_name in ("Standard", "EZDXF"):
+        if ds_name in doc.dimstyles:
+            ds = doc.dimstyles.get(ds_name)
+            ds.dxf.dimlfac = 1.0
+            ds.dxf.dimscale = 1.0
+            ds.dxf.dimdec = 2 if unit == "m" else 1
+            ds.dxf.dimtxt = 0.25 if unit == "m" else 200.0
+            ds.dxf.dimasz = 0.15 if unit == "m" else 150.0
     return doc
 
 

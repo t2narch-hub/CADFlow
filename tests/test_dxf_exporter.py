@@ -51,6 +51,9 @@ def test_dxf_exact_1to1_scaling_mm_and_ocg_layers(sample_pdf: str, tmp_path: Pat
     assert len(auditor.errors) == 0
     assert doc.header["$INSUNITS"] == 4  # Millimeters
     assert doc.header["$MEASUREMENT"] == 1  # Metric
+    assert doc.header["$DIMLFAC"] == 1.0  # Exact 1:1 AutoCAD dim measurement (never 100x!)
+    assert doc.header["$DIMSTYLE"] == "Standard"
+    assert doc.dimstyles.get("Standard").dxf.dimlfac == 1.0
 
     msp = doc.modelspace()
 

@@ -241,11 +241,13 @@ def analyze_pdf(pdf_path: str) -> List[PageConfig]:
 
 
 def extract_page_snap_points(
-    pdf_path: str, page_index: int, max_points: int = 8000
+    pdf_path: str, page_index: int, max_points: int = 16000
 ) -> List[Point2D]:
-    """Extract deduplicated vector endpoints (in upright page pt) for Osnap during 2-point pick."""
+    """Extract deduplicated vector endpoints + orthogonal line intersections (in upright page pt)."""
     doc = fitz.open(pdf_path)
     pts_set = set()
+    h_segs: List[Tuple[float, float, float]] = []  # (y, x0, x1)
+    v_segs: List[Tuple[float, float, float]] = []  # (x, y0, y1)
     try:
         page = doc[page_index]
         for d in page.get_drawings():
@@ -253,8 +255,15 @@ def extract_page_snap_points(
                 op = item[0]
                 if op == "l":
                     p1, p2 = item[1], item[2]
-                    pts_set.add((round(p1.x, 2), round(p1.y, 2)))
-                    pts_set.add((round(p2.x, 2), round(p2.y, 2)))
+                    x1, y1 = round(p1.x, 2), round(p1.y, 2)
+                    x2, y2 = round(p2.x, 2), round(p2.y, 2)
+                    pts_set.add((x1, y1))
+                    pts_set.add((x2, y2))
+                    # Collect long horizontal/vertical lines (gridlines, dimension ticks, walls)
+                    if abs(y1 - y2) <= 0.15 and abs(x2 - x1) >= 12.0 and len(h_segs) < 600:
+                        h_segs.append((0.5 * (y1 + y2), min(x1, x2), max(x1, x2)))
+                    elif abs(x1 - x2) <= 0.15 and abs(y2 - y1) >= 12.0 and len(v_segs) < 600:
+                        v_segs.append((0.5 * (x1 + x2), min(y1, y2), max(y1, y2)))
                 elif op == "re":
                     r = item[1]
                     pts_set.add((round(r.x0, 2), round(r.y0, 2)))
@@ -266,6 +275,16 @@ def extract_page_snap_points(
                     pts_set.add((round(p0.x, 2), round(p0.y, 2)))
                     pts_set.add((round(p3.x, 2), round(p3.y, 2)))
             if len(pts_set) >= max_points:
+                break
+
+        # Compute exact orthogonal intersections (e.g. Grid A × Grid 1, dim line × extension line)
+        for hy, hx0, hx1 in h_segs:
+            for vx, vy0, vy1 in v_segs:
+                if hx0 - 0.5 <= vx <= hx1 + 0.5 and vy0 - 0.5 <= hy <= vy1 + 0.5:
+                    pts_set.add((round(vx, 2), round(hy, 2)))
+                    if len(pts_set) >= max_points + 4000:
+                        break
+            if len(pts_set) >= max_points + 4000:
                 break
     finally:
         doc.close()
