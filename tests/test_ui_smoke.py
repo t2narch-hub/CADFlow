@@ -62,6 +62,25 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     assert win.progress_pill.progress_bar.value() == 1000
     assert win.status_progress.progress_bar.value() == 1000
 
+    # Test Thin Lines view-only toggle (ON -> async render -> OFF)
+    assert win.canvas.is_thin_lines() is False
+    win.inspector.chk_thin_lines.setChecked(True)
+    deadline = _time.monotonic() + 4.0
+    while win.canvas.is_preview_busy() and _time.monotonic() < deadline:
+        qapp.processEvents()
+        _time.sleep(0.02)
+    qapp.processEvents()
+    assert win.canvas.is_thin_lines() is True
+    assert not win.canvas.is_preview_busy()
+
+    win._toggle_thin_lines_shortcut()
+    deadline = _time.monotonic() + 4.0
+    while win.canvas.is_preview_busy() and _time.monotonic() < deadline:
+        qapp.processEvents()
+        _time.sleep(0.02)
+    qapp.processEvents()
+    assert win.canvas.is_thin_lines() is False
+
     # Test middle-mouse-button pan (including while Pick 2 Points is active!)
     win.canvas.start_pick_mode()
     cam_before = win.canvas.get_camera_state()

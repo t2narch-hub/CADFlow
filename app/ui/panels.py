@@ -277,6 +277,7 @@ class InspectorPanel(QFrame):
     """Right studio inspector for Solid Hatch settings, Metric Scale 1:1, and Export controls."""
 
     hatch_changed = Signal()
+    thin_lines_toggled = Signal(bool)
     scale_changed = Signal()
     pick_2_points_clicked = Signal()
     apply_scale_all_clicked = Signal()
@@ -369,6 +370,11 @@ class InspectorPanel(QFrame):
         self.chk_remove_raster.setChecked(False)
         self.chk_remove_raster.toggled.connect(self._on_hatch_ui_changed)
         c1.addWidget(self.chk_remove_raster)
+
+        self.chk_thin_lines = QCheckBox()
+        self.chk_thin_lines.setChecked(False)
+        self.chk_thin_lines.toggled.connect(self.thin_lines_toggled.emit)
+        c1.addWidget(self.chk_thin_lines)
 
         # Detected color palette
         col_hdr = QHBoxLayout()
@@ -602,6 +608,8 @@ class InspectorPanel(QFrame):
         self.chk_remove_shading.setText(tr(lang, "remove_shading"))
         self.chk_remove_semi.setText(tr(lang, "remove_semi"))
         self.chk_remove_raster.setText(tr(lang, "remove_raster"))
+        self.chk_thin_lines.setText(tr(lang, "thin_lines"))
+        self.chk_thin_lines.setToolTip(tr(lang, "thin_lines_tip"))
         self.lbl_colors.setText(tr(lang, "detected_colors"))
         self.btn_reset_colors.setText(tr(lang, "reset"))
         self.btn_apply_hatch_all.setText(tr(lang, "apply_hatch_all"))

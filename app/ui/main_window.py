@@ -171,6 +171,10 @@ class MainWindow(QMainWindow):
         self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self._esc_shortcut.activated.connect(self._on_escape_pressed)
 
+        # Standard CAD/PDF Thin Lines toggle shortcut (Ctrl+5)
+        self._thin_lines_shortcut = QShortcut(QKeySequence("Ctrl+5"), self)
+        self._thin_lines_shortcut.activated.connect(self._toggle_thin_lines_shortcut)
+
         if initial_pdfs:
             self.load_pdf_paths(initial_pdfs, async_mode=False)
 
@@ -389,6 +393,7 @@ class MainWindow(QMainWindow):
         # Right Inspector Panel
         self.inspector = InspectorPanel()
         self.inspector.hatch_changed.connect(self._on_hatch_changed)
+        self.inspector.thin_lines_toggled.connect(self._on_thin_lines_toggled)
         self.inspector.scale_changed.connect(self._on_scale_changed)
         self.inspector.pick_2_points_clicked.connect(self._toggle_pick_mode)
         self.inspector.apply_scale_all_clicked.connect(self._apply_scale_to_all)
@@ -1019,7 +1024,16 @@ class MainWindow(QMainWindow):
         elif src == "preview":
             self.canvas.cancel_preview_task()
 
-    # ---- Preview View-Mode Switching Progress (Original / Highlight / Cleaned / DPI) ----
+    # ---- Thin Lines View-Only Toggle ----
+    def _on_thin_lines_toggled(self, enabled: bool) -> None:
+        self.canvas.set_thin_lines(enabled)
+
+    def _toggle_thin_lines_shortcut(self) -> None:
+        self.inspector.chk_thin_lines.setChecked(
+            not self.inspector.chk_thin_lines.isChecked()
+        )
+
+    # ---- Preview View-Mode Switching Progress (Original / Highlight / Cleaned / DPI / Thin Lines) ----
     def _preview_kind_titles(self, kind: str) -> Tuple[str, str]:
         dpi = self.canvas.get_preview_dpi()
         if kind == "cleaned":
@@ -1028,6 +1042,10 @@ class MainWindow(QMainWindow):
             return (tr(self._lang, "task_view_highlight"), tr(self._lang, "view_highlight"))
         if kind == "dpi":
             return (tr(self._lang, "task_dpi_render", dpi=dpi), f"{dpi} DPI")
+        if kind == "thin_on":
+            return (tr(self._lang, "task_thin_on"), "Thin Lines")
+        if kind == "thin_off":
+            return (tr(self._lang, "task_thin_off"), "Lineweights")
         return (tr(self._lang, "task_view_original"), tr(self._lang, "view_original"))
 
     def _on_preview_task_started(self, kind: str, detail: str, cancellable: bool) -> None:
@@ -1064,6 +1082,14 @@ class MainWindow(QMainWindow):
             title = f"{dpi} DPI"
             detail = tr(self._lang, "task_ready_original", dpi=dpi)
             short = f"{dpi} DPI"
+        elif kind == "thin_on":
+            title = "Thin Lines ON"
+            detail = tr(self._lang, "task_ready_thin_on", dpi=dpi)
+            short = "Thin Lines ON"
+        elif kind == "thin_off":
+            title = "Thin Lines OFF"
+            detail = tr(self._lang, "task_ready_thin_off", dpi=dpi)
+            short = "Thin Lines OFF"
         else:
             title = tr(self._lang, "view_original")
             detail = tr(

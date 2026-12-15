@@ -58,6 +58,21 @@ def test_batch_export_emits_monotonic_progress_and_supports_cancel(tmp_path: Pat
     assert len(cleaned_bytes) > 100
     assert preview_events[-1][0] == pytest.approx(1.0, abs=1e-4)
 
+    # View-only Thin Lines rewrites all stroke widths to 0 w
+    import io
+    import pikepdf
+    from app.core.hatch_cleaner import make_single_page_thin_lines_bytes
+
+    tl_bytes = make_single_page_thin_lines_bytes(pdf_path, 0)
+    with pikepdf.open(io.BytesIO(tl_bytes)) as tl_pdf:
+        w_vals = [
+            float(ops[0])
+            for ops, op in pikepdf.parse_content_stream(tl_pdf.pages[0])
+            if str(op) == "w"
+        ]
+        assert len(w_vals) >= 1
+        assert all(v == 0.0 for v in w_vals)
+
     # Cancellation raises TaskCancelledError immediately
     with pytest.raises(TaskCancelledError):
         run_export_batch(

@@ -94,6 +94,12 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "task_done": "Done ({elapsed})",
         "task_cancelled": "Task cancelled",
         "task_cancel": "Cancel",
+        "thin_lines": "Thin Lines (Preview only · Ctrl+5)",
+        "thin_lines_tip": "Display all vector strokes as 1px hairlines for easier Osnap & 2-point picking (does not affect exported PDF/DXF lineweights)",
+        "task_thin_on": "Enabling Thin Lines (1px)",
+        "task_thin_off": "Restoring Normal Lineweights",
+        "task_ready_thin_on": "Thin Lines ON · 1px hairline strokes ({dpi} DPI)",
+        "task_ready_thin_off": "Thin Lines OFF · Original lineweights ({dpi} DPI)",
     },
     "vi": {
         "app_title": "CADFlow — Xóa Solid Hatch & Xuất CAD 1:1 cho Bản vẽ Xây dựng",
@@ -184,6 +190,12 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "task_done": "Xong ({elapsed})",
         "task_cancelled": "Đã hủy tác vụ",
         "task_cancel": "Hủy",
+        "thin_lines": "Thin Lines — Nét mảnh (Chỉ xem · Ctrl+5)",
+        "thin_lines_tip": "Tắt toàn bộ độ dày nét hiển thị (nét mảnh 1px) để bắt điểm chính xác hơn (không ảnh hưởng độ dày nét khi xuất PDF/DXF)",
+        "task_thin_on": "Đang bật chế độ Thin Lines (nét mảnh)",
+        "task_thin_off": "Đang khôi phục độ dày nét gốc",
+        "task_ready_thin_on": "Đã bật Thin Lines · Nét mảnh 1px ({dpi} DPI)",
+        "task_ready_thin_off": "Đã tắt Thin Lines · Độ dày nét gốc ({dpi} DPI)",
     },
 }
 

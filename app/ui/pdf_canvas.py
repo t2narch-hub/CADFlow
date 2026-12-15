@@ -35,7 +35,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from app.core.geometry_utils import Point2D, SpatialSnapIndex
-from app.core.hatch_cleaner import clean_single_page_to_bytes
+from app.core.hatch_cleaner import (
+    clean_single_page_to_bytes,
+    make_single_page_thin_lines_bytes,
+)
 from app.core.pdf_analyzer import extract_page_snap_points
 from app.core.progress import TaskCancelledError
 from app.models import PT_TO_MM, HatchSettings, PageConfig
@@ -57,7 +60,7 @@ def _render_fitz_page_to_qimage(page: fitz.Page, preview_dpi: int) -> Tuple[QIma
 
 
 class _PreviewRenderWorker(QThread):
-    """Background worker for Cleaned stream surgery + high-DPI QImage rasterization."""
+    """Background worker for Cleaned / Thin-Lines stream surgery + high-DPI QImage rasterization."""
 
     progress = Signal(int, float, str)  # (req_id, fraction 0..1, detail)
     completed = Signal(int, str, str, object, object, float)  # (req_id, mode, cache_key, pdf_bytes, qimage, scale)
@@ -74,6 +77,7 @@ class _PreviewRenderWorker(QThread):
         hatch_settings: HatchSettings,
         preview_dpi: int,
         cancel_event: threading.Event,
+        thin_lines: bool = False,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -85,6 +89,7 @@ class _PreviewRenderWorker(QThread):
         self._hatch = hatch_settings.clone()
         self._dpi = preview_dpi
         self._cancel = cancel_event
+        self._thin_lines = thin_lines
 
     def _is_cancelled(self) -> bool:
         return self._cancel.is_set()
@@ -106,12 +111,14 @@ class _PreviewRenderWorker(QThread):
                     self._hatch,
                     progress_cb=_clean_cb,
                     cancel_check=self._is_cancelled,
+                    thin_lines=self._thin_lines,
                 )
                 if self._is_cancelled():
                     self.cancelled.emit(self._req_id)
                     return
 
-                self.progress.emit(self._req_id, 0.72, f"Rendering {self._dpi} DPI cleaned sheet…")
+                lbl = "cleaned thin-line" if self._thin_lines else "cleaned"
+                self.progress.emit(self._req_id, 0.72, f"Rendering {self._dpi} DPI {lbl} sheet…")
                 doc = fitz.open(stream=pdf_bytes, filetype="pdf")
                 try:
                     if self._is_cancelled():
@@ -125,6 +132,38 @@ class _PreviewRenderWorker(QThread):
                     self.cancelled.emit(self._req_id)
                     return
                 self.progress.emit(self._req_id, 0.98, "Applying cleaned preview…")
+                self.completed.emit(
+                    self._req_id, self._mode, self._cache_key, pdf_bytes, qimg, used_scale
+                )
+            elif self._thin_lines:
+                def _tl_cb(f: float, detail: str) -> None:
+                    if not self._is_cancelled():
+                        self.progress.emit(self._req_id, 0.04 + 0.56 * f, detail)
+
+                pdf_bytes = make_single_page_thin_lines_bytes(
+                    self._pdf_path,
+                    self._page_index,
+                    progress_cb=_tl_cb,
+                    cancel_check=self._is_cancelled,
+                )
+                if self._is_cancelled():
+                    self.cancelled.emit(self._req_id)
+                    return
+
+                self.progress.emit(self._req_id, 0.66, f"Rendering {self._dpi} DPI Thin Lines…")
+                doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+                try:
+                    if self._is_cancelled():
+                        self.cancelled.emit(self._req_id)
+                        return
+                    qimg, used_scale = _render_fitz_page_to_qimage(doc[0], self._dpi)
+                finally:
+                    doc.close()
+
+                if self._is_cancelled():
+                    self.cancelled.emit(self._req_id)
+                    return
+                self.progress.emit(self._req_id, 0.98, "Applying Thin Lines preview…")
                 self.completed.emit(
                     self._req_id, self._mode, self._cache_key, pdf_bytes, qimg, used_scale
                 )
@@ -186,6 +225,7 @@ class PdfPreviewCanvas(QWidget):
         self._view_mode: str = "highlight"
         self._prev_view_mode: str = "highlight"
         self._preview_dpi: int = 300
+        self._thin_lines: bool = False
 
         # Camera in PDF page points (1 pt = 1/72 inch)
         self._zoom: float = 1.0
@@ -197,6 +237,7 @@ class PdfPreviewCanvas(QWidget):
 
         # Cached open fitz documents & DisplayLists (parsing once -> 5-10x faster clips!)
         self._open_docs: Dict[str, fitz.Document] = {}
+        self._thin_orig_doc_cache: OrderedDict[str, fitz.Document] = OrderedDict()
         self._cleaned_doc_cache: OrderedDict[str, fitz.Document] = OrderedDict()
         self._displaylist_cache: OrderedDict[str, fitz.DisplayList] = OrderedDict()
 
@@ -298,6 +339,12 @@ class PdfPreviewCanvas(QWidget):
             except Exception:
                 pass
         self._open_docs.clear()
+        for doc in self._thin_orig_doc_cache.values():
+            try:
+                doc.close()
+            except Exception:
+                pass
+        self._thin_orig_doc_cache.clear()
         for doc in self._cleaned_doc_cache.values():
             try:
                 doc.close()
@@ -308,6 +355,46 @@ class PdfPreviewCanvas(QWidget):
     def set_dark_theme(self, dark: bool) -> None:
         self._dark_theme = dark
         self.update()
+
+    def is_thin_lines(self) -> bool:
+        return self._thin_lines
+
+    def set_thin_lines(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._thin_lines:
+            return
+        self._cancel_inflight_preview(revert_mode=False)
+        self._thin_lines = enabled
+        self._clear_hq_tile()
+        self._loupe_hq_image = None
+
+        page = self._page
+        if page is None:
+            self.update()
+            return
+
+        kind = "thin_on" if enabled else "thin_off"
+        if self._view_mode == "cleaned":
+            ckey = self._cleaned_cache_key(page)
+            if ckey in self._cleaned_pixmap_cache:
+                self._cleaned_pixmap_cache.move_to_end(ckey)
+                self._schedule_hq_tile()
+                self.update()
+                self.preview_task_finished.emit(kind, True, 0)
+            else:
+                self._start_preview_worker("cleaned", kind=kind)
+                self.update()
+        else:
+            okey = self._orig_cache_key(page)
+            if okey in self._orig_pixmap_cache:
+                self._orig_pixmap_cache.move_to_end(okey)
+                self._schedule_hq_tile()
+                self.update()
+                hl = len(self._cached_highlight_rects) if self._view_mode == "highlight" else 0
+                self.preview_task_finished.emit(kind, True, hl)
+            else:
+                self._start_preview_worker(self._view_mode, kind=kind)
+                self.update()
 
     def set_preview_dpi(self, dpi: int) -> None:
         dpi = max(72, min(600, int(dpi)))
@@ -353,7 +440,7 @@ class PdfPreviewCanvas(QWidget):
         if page is None:
             self.update()
             return
-        self._ensure_original_pixmap(page)
+
         if camera is not None:
             self._zoom = camera.zoom
             self._pan_x = camera.pan_x
@@ -361,12 +448,23 @@ class PdfPreviewCanvas(QWidget):
             self._view_mode = camera.view_mode
             self._prev_view_mode = camera.view_mode
             self.zoom_changed.emit(self._zoom)
-            if self._view_mode == "cleaned":
-                ckey = self._cleaned_cache_key(page)
-                if ckey not in self._cleaned_pixmap_cache:
-                    self._start_preview_worker("cleaned", kind="cleaned")
         else:
             self.fit_to_view()
+
+        if self._view_mode == "cleaned":
+            ckey = self._cleaned_cache_key(page)
+            if ckey not in self._cleaned_pixmap_cache:
+                # Ensure base normal pixmap exists as instant visual backdrop if fast
+                if not self._thin_lines:
+                    self._ensure_original_pixmap(page)
+                self._start_preview_worker("cleaned", kind="cleaned")
+        elif self._thin_lines:
+            okey = self._orig_cache_key(page)
+            if okey not in self._orig_pixmap_cache:
+                self._start_preview_worker(self._view_mode, kind="thin_on")
+        else:
+            self._ensure_original_pixmap(page)
+
         self._schedule_hq_tile()
         self.update()
 
@@ -379,7 +477,7 @@ class PdfPreviewCanvas(QWidget):
         )
 
     def _orig_cache_key(self, page_cfg: PageConfig) -> str:
-        return f"{page_cfg.page_id}|{self._preview_dpi}"
+        return f"{page_cfg.page_id}|{self._preview_dpi}|tl={int(self._thin_lines)}"
 
     def set_view_mode(self, mode: str) -> None:
         self._cancel_inflight_preview(revert_mode=False)
@@ -442,7 +540,8 @@ class PdfPreviewCanvas(QWidget):
         cache_key = (
             self._cleaned_cache_key(page) if mode == "cleaned" else self._orig_cache_key(page)
         )
-        detail = f"P{page.page_index + 1} · {self._preview_dpi} DPI"
+        tl_tag = " · Thin Lines" if self._thin_lines else ""
+        detail = f"P{page.page_index + 1} · {self._preview_dpi} DPI{tl_tag}"
         self.preview_task_started.emit(kind, detail, True)
 
         worker = _PreviewRenderWorker(
@@ -454,6 +553,7 @@ class PdfPreviewCanvas(QWidget):
             hatch_settings=page.hatch,
             preview_dpi=self._preview_dpi,
             cancel_event=cancel_ev,
+            thin_lines=self._thin_lines,
             parent=self,
         )
         worker.progress.connect(self._on_preview_worker_progress)
@@ -502,12 +602,29 @@ class PdfPreviewCanvas(QWidget):
                     pass
             if pm is not None:
                 self._cleaned_pixmap_cache[cache_key] = (pm, used_scale)
-                while len(self._cleaned_pixmap_cache) > 2:
+                while len(self._cleaned_pixmap_cache) > 3:
                     self._cleaned_pixmap_cache.popitem(last=False)
         else:
+            if isinstance(pdf_bytes, (bytes, bytearray)) and pdf_bytes and self._page is not None:
+                doc_key = f"{self._page.page_id}|tl=1"
+                try:
+                    old = self._thin_orig_doc_cache.pop(doc_key, None)
+                    if old is not None:
+                        old.close()
+                    self._thin_orig_doc_cache[doc_key] = fitz.open(
+                        stream=bytes(pdf_bytes), filetype="pdf"
+                    )
+                    while len(self._thin_orig_doc_cache) > 3:
+                        _, evicted = self._thin_orig_doc_cache.popitem(last=False)
+                        try:
+                            evicted.close()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
             if pm is not None:
                 self._orig_pixmap_cache[cache_key] = (pm, used_scale)
-                while len(self._orig_pixmap_cache) > 3:
+                while len(self._orig_pixmap_cache) > 4:
                     self._orig_pixmap_cache.popitem(last=False)
 
         self._prev_view_mode = self._view_mode
@@ -630,13 +747,29 @@ class PdfPreviewCanvas(QWidget):
             self._open_docs[pdf_path] = doc
         return doc
 
+    def _get_thin_orig_doc(self, page_cfg: PageConfig) -> fitz.Document:
+        doc_key = f"{page_cfg.page_id}|tl=1"
+        if doc_key in self._thin_orig_doc_cache:
+            self._thin_orig_doc_cache.move_to_end(doc_key)
+            return self._thin_orig_doc_cache[doc_key]
+        pdf_bytes = make_single_page_thin_lines_bytes(page_cfg.pdf_path, page_cfg.page_index)
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        self._thin_orig_doc_cache[doc_key] = doc
+        while len(self._thin_orig_doc_cache) > 3:
+            _, old_doc = self._thin_orig_doc_cache.popitem(last=False)
+            try:
+                old_doc.close()
+            except Exception:
+                pass
+        return doc
+
     def _cleaned_cache_key(self, page_cfg: PageConfig) -> str:
         h = page_cfg.hatch
         kept = ",".join(sorted(h.kept_color_hexes))
         return (
-            f"{page_cfg.page_id}|{self._preview_dpi}|{h.enabled}|{h.min_area_mm2:.2f}|"
-            f"{h.keep_outlines}|{h.remove_shading}|{h.remove_semi_transparent}|"
-            f"{h.remove_raster_images}|{kept}"
+            f"{page_cfg.page_id}|{self._preview_dpi}|tl={int(self._thin_lines)}|"
+            f"{h.enabled}|{h.min_area_mm2:.2f}|{h.keep_outlines}|{h.remove_shading}|"
+            f"{h.remove_semi_transparent}|{h.remove_raster_images}|{kept}"
         )
 
     def _get_cleaned_doc(self, page_cfg: PageConfig) -> fitz.Document:
@@ -645,7 +778,10 @@ class PdfPreviewCanvas(QWidget):
             self._cleaned_doc_cache.move_to_end(key)
             return self._cleaned_doc_cache[key]
         pdf_bytes = clean_single_page_to_bytes(
-            page_cfg.pdf_path, page_cfg.page_index, page_cfg.hatch
+            page_cfg.pdf_path,
+            page_cfg.page_index,
+            page_cfg.hatch,
+            thin_lines=self._thin_lines,
         )
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         self._cleaned_doc_cache[key] = doc
@@ -665,8 +801,14 @@ class PdfPreviewCanvas(QWidget):
                 self._displaylist_cache.move_to_end(dl_key)
                 return self._displaylist_cache[dl_key]
             dl = self._get_cleaned_doc(page_cfg)[0].get_displaylist()
+        elif self._thin_lines:
+            dl_key = f"orig|{page_cfg.page_id}|tl=1"
+            if dl_key in self._displaylist_cache:
+                self._displaylist_cache.move_to_end(dl_key)
+                return self._displaylist_cache[dl_key]
+            dl = self._get_thin_orig_doc(page_cfg)[0].get_displaylist()
         else:
-            dl_key = f"orig|{page_cfg.page_id}"
+            dl_key = f"orig|{page_cfg.page_id}|tl=0"
             if dl_key in self._displaylist_cache:
                 self._displaylist_cache.move_to_end(dl_key)
                 return self._displaylist_cache[dl_key]
@@ -687,10 +829,13 @@ class PdfPreviewCanvas(QWidget):
         if key in self._orig_pixmap_cache:
             self._orig_pixmap_cache.move_to_end(key)
             return self._orig_pixmap_cache[key]
-        fitz_page = self._get_source_doc(page_cfg.pdf_path)[page_cfg.page_index]
+        if self._thin_lines:
+            fitz_page = self._get_thin_orig_doc(page_cfg)[0]
+        else:
+            fitz_page = self._get_source_doc(page_cfg.pdf_path)[page_cfg.page_index]
         pm, used_scale = self._render_fitz_page(fitz_page)
         self._orig_pixmap_cache[key] = (pm, used_scale)
-        while len(self._orig_pixmap_cache) > 3:
+        while len(self._orig_pixmap_cache) > 4:
             self._orig_pixmap_cache.popitem(last=False)
         return pm, used_scale
 
@@ -702,7 +847,7 @@ class PdfPreviewCanvas(QWidget):
         fitz_page = self._get_cleaned_doc(page_cfg)[0]
         pm, used_scale = self._render_fitz_page(fitz_page)
         self._cleaned_pixmap_cache[key] = (pm, used_scale)
-        while len(self._cleaned_pixmap_cache) > 2:
+        while len(self._cleaned_pixmap_cache) > 3:
             self._cleaned_pixmap_cache.popitem(last=False)
         return pm, used_scale
 
@@ -817,20 +962,22 @@ class PdfPreviewCanvas(QWidget):
 
         page = self._page
         pm: Optional[QPixmap] = None
+        fallback_orig = self._orig_pixmap_cache.get(f"{page.page_id}|{self._preview_dpi}|tl=0")
         if self._view_mode == "cleaned":
             ckey = self._cleaned_cache_key(page)
             cached_clean = self._cleaned_pixmap_cache.get(ckey)
             if cached_clean is not None:
                 pm = cached_clean[0]
             else:
-                # Never block paintEvent while async Cleaned worker is running; show original underneath
-                cached_orig = self._orig_pixmap_cache.get(self._orig_cache_key(page))
+                cached_orig = self._orig_pixmap_cache.get(self._orig_cache_key(page)) or fallback_orig
                 if cached_orig is not None:
                     pm = cached_orig[0]
         else:
             cached_orig = self._orig_pixmap_cache.get(self._orig_cache_key(page))
             if cached_orig is not None:
                 pm = cached_orig[0]
+            elif self.is_preview_busy() and fallback_orig is not None:
+                pm = fallback_orig[0]
             elif not self.is_preview_busy():
                 pm, _ = self._ensure_original_pixmap(page)
 

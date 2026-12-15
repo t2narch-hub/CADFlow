@@ -130,12 +130,16 @@ def _clean_content_stream_instructions(
     cleaned_xobjects: Dict[int, pikepdf.Object],
     progress_cb: Optional[SubProgressCallback] = None,
     cancel_check: Optional[CancelCheck] = None,
+    thin_lines: bool = False,
 ) -> None:
     """Parse and rewrite PDF drawing operators on a page or Form XObject stream."""
     if cancel_check and cancel_check():
         raise TaskCancelledError()
     instructions = pikepdf.parse_content_stream(stream_owner)
     new_instructions: List[Tuple[list, pikepdf.Operator]] = []
+    if thin_lines:
+        # PDF ISO 32000 §8.4.3.2: 0 w forces 1-device-pixel hairline stroke at any zoom
+        new_instructions.append(([0], pikepdf.Operator("w")))
 
     gs = _GraphicsState(ctm=initial_ctm)
     gs_stack: List[_GraphicsState] = []
@@ -172,6 +176,10 @@ def _clean_content_stream_instructions(
                 progress_cb(frac, f"Cleaning stream ({stats.hatches_removed} hatches)")
         op = str(operator)
 
+        if thin_lines and op == "w":
+            new_instructions.append(([0], pikepdf.Operator("w")))
+            continue
+
         # ---- Graphics state operators ----
         if op == "q":
             gs_stack.append(gs.clone())
@@ -192,6 +200,8 @@ def _clean_content_stream_instructions(
             if alpha is not None:
                 gs.fill_alpha = alpha
             new_instructions.append((operands, operator))
+            if thin_lines:
+                new_instructions.append(([0], pikepdf.Operator("w")))
             continue
 
         # ---- Fill color operators ----
@@ -398,6 +408,7 @@ def _clean_content_stream_instructions(
                             cleaned_xobjects=cleaned_xobjects,
                             progress_cb=None,
                             cancel_check=cancel_check,
+                            thin_lines=thin_lines,
                         )
             new_instructions.append((operands, operator))
             continue
@@ -426,6 +437,114 @@ def _clean_content_stream_instructions(
     else:
         # Form XObject stream
         stream_owner.write(rewritten_bytes)
+
+
+def _apply_thin_lines_only_stream(
+    pdf: pikepdf.Pdf,
+    stream_owner,
+    resources,
+    visited_xobjects: Set[Tuple[int, int]],
+    progress_cb: Optional[SubProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
+) -> None:
+    """Fast view-only stream rewrite forcing all stroke widths to 0 w (hairline) without touching fills."""
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
+    instructions = pikepdf.parse_content_stream(stream_owner)
+    new_instructions: List[Tuple[list, pikepdf.Operator]] = [([0], pikepdf.Operator("w"))]
+
+    total_ops = len(instructions)
+    step_every = max(2500, total_ops // 20) if total_ops > 0 else 2500
+
+    for idx_op, (operands, operator) in enumerate(instructions):
+        if idx_op % step_every == 0:
+            if cancel_check and cancel_check():
+                raise TaskCancelledError()
+            if progress_cb is not None and total_ops > 0:
+                progress_cb(min(0.90, idx_op / float(total_ops)), "Applying Thin Lines (0 w)")
+        op = str(operator)
+        if op == "w":
+            new_instructions.append(([0], pikepdf.Operator("w")))
+            continue
+        if op == "gs":
+            new_instructions.append((operands, operator))
+            new_instructions.append(([0], pikepdf.Operator("w")))
+            continue
+        if op == "Do" and len(operands) == 1:
+            xname = str(operands[0])
+            xobj_dict = resources.get("/XObject") if resources is not None else None
+            if xobj_dict is not None and xname in xobj_dict:
+                xobj = xobj_dict[xname]
+                if str(xobj.get("/Subtype", "")) == "/Form":
+                    objgen = xobj.objgen
+                    if objgen not in visited_xobjects:
+                        visited_xobjects.add(objgen)
+                        sub_res = xobj.get("/Resources") or resources
+                        _apply_thin_lines_only_stream(
+                            pdf=pdf,
+                            stream_owner=xobj,
+                            resources=sub_res,
+                            visited_xobjects=visited_xobjects,
+                            progress_cb=None,
+                            cancel_check=cancel_check,
+                        )
+            new_instructions.append((operands, operator))
+            continue
+        new_instructions.append((operands, operator))
+
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
+    if progress_cb is not None:
+        progress_cb(0.95, "Writing Thin Lines stream")
+    rewritten_bytes = pikepdf.unparse_content_stream(new_instructions)
+    if isinstance(stream_owner, pikepdf.Page):
+        stream_owner.Contents = pdf.make_stream(rewritten_bytes)
+    else:
+        stream_owner.write(rewritten_bytes)
+
+
+def make_single_page_thin_lines_bytes(
+    source_pdf: str,
+    page_index: int,
+    progress_cb: Optional[SubProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
+) -> bytes:
+    """Create an in-memory single-page PDF with all strokes forced to 1px hairline (view-only)."""
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
+    if progress_cb:
+        progress_cb(0.05, "Opening page for Thin Lines")
+
+    buf = io.BytesIO()
+    with pikepdf.open(source_pdf) as pdf:
+        out_pdf = pikepdf.Pdf.new()
+        try:
+            out_pdf.pages.append(pdf.pages[page_index])
+            page = out_pdf.pages[0]
+            resources = page.get("/Resources")
+
+            def _sub_cb(f: float, detail: str) -> None:
+                if progress_cb:
+                    progress_cb(0.08 + 0.80 * f, detail)
+
+            _apply_thin_lines_only_stream(
+                pdf=out_pdf,
+                stream_owner=page,
+                resources=resources,
+                visited_xobjects=set(),
+                progress_cb=_sub_cb if progress_cb else None,
+                cancel_check=cancel_check,
+            )
+            if cancel_check and cancel_check():
+                raise TaskCancelledError()
+            if progress_cb:
+                progress_cb(0.92, "Building Thin Lines buffer")
+            out_pdf.save(buf)
+        finally:
+            out_pdf.close()
+    if progress_cb:
+        progress_cb(1.0, "Thin Lines stream ready")
+    return buf.getvalue()
 
 
 def clean_pdf_pages(
@@ -528,6 +647,7 @@ def clean_single_page_to_bytes(
     settings: HatchSettings,
     progress_cb: Optional[SubProgressCallback] = None,
     cancel_check: Optional[CancelCheck] = None,
+    thin_lines: bool = False,
 ) -> bytes:
     """Clean one page in memory and return PDF bytes (used by live 'Cleaned' preview mode)."""
     if cancel_check and cancel_check():
@@ -540,7 +660,7 @@ def clean_single_page_to_bytes(
         out_pdf = pikepdf.Pdf.new()
         try:
             out_pdf.pages.append(pdf.pages[page_index])
-            if settings.enabled or settings.remove_raster_images:
+            if settings.enabled or settings.remove_raster_images or thin_lines:
                 page = out_pdf.pages[0]
                 mbox = page.MediaBox
                 w_pt = abs(float(mbox[2]) - float(mbox[0]))
@@ -563,6 +683,7 @@ def clean_single_page_to_bytes(
                     cleaned_xobjects={},
                     progress_cb=_sub_cb if progress_cb else None,
                     cancel_check=cancel_check,
+                    thin_lines=thin_lines,
                 )
             if cancel_check and cancel_check():
                 raise TaskCancelledError()
