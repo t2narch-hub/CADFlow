@@ -1,46 +1,66 @@
-"""Antigravity Studio modern Dark & Light QSS stylesheets + Fusion QPalette for PySide6."""
+"""CADFlow Studio Light (default) & Soft Dark Grey QSS + Fusion QPalette + PyInstaller-safe asset resolver."""
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 from PySide6.QtGui import QColor, QPalette
 
-DARK_PALETTE = {
-    "bg": "#0d1017",
-    "sidebar": "#111622",
-    "content": "#0a0d14",
-    "card": "#161c2a",
-    "secondary": "#1e2638",
-    "border": "#2a354d",
-    "fg": "#eef2ff",
-    "muted": "#8b98b8",
-    "primary": "#6366f1",
-    "primary_hover": "#7578f8",
-    "primary_fg": "#ffffff",
-    "success": "#22c55e",
-    "warning": "#f59e0b",
-    "error": "#f43f5e",
-}
-
+# Approved palette: Engineering Blue (#2f75c3 / #3b84d4) + Light default & Soft Architectural Dark Grey
 LIGHT_PALETTE = {
-    "bg": "#f5f7fb",
+    "bg": "#f3f4f6",
     "sidebar": "#ffffff",
-    "content": "#edf1f7",
+    "content": "#e8ecf1",
     "card": "#ffffff",
-    "secondary": "#edf2f9",
-    "border": "#d8e0ee",
-    "fg": "#0f172a",
-    "muted": "#64748b",
-    "primary": "#4f46e5",
-    "primary_hover": "#4338ca",
+    "input": "#f7f8fa",
+    "secondary": "#eceff4",
+    "border": "#d8dee8",
+    "fg": "#181c24",
+    "muted": "#647082",
+    "primary": "#2f75c3",
+    "primary_hover": "#2562a8",
     "primary_fg": "#ffffff",
     "success": "#16a34a",
     "warning": "#d97706",
     "error": "#e11d48",
 }
 
+DARK_PALETTE = {
+    "bg": "#2c2f34",
+    "sidebar": "#33373d",
+    "content": "#26292e",
+    "card": "#3b4048",
+    "input": "#2f3339",
+    "secondary": "#454b54",
+    "border": "#525964",
+    "fg": "#f3f5f8",
+    "muted": "#b8c0cc",
+    "primary": "#3b84d4",
+    "primary_hover": "#4c92df",
+    "primary_fg": "#ffffff",
+    "success": "#34d399",
+    "warning": "#fbbf24",
+    "error": "#fb7185",
+}
 
-def build_palette(dark: bool = True) -> QPalette:
-    """Build explicit Qt Fusion QPalette so native Windows 11 white never leaks into Dark Mode."""
+
+def asset_path(filename: str) -> str:
+    """Resolve path inside app/assets for both source runs and PyInstaller --onefile bundles."""
+    if hasattr(sys, "_MEIPASS"):
+        base = Path(getattr(sys, "_MEIPASS")) / "app" / "assets"
+    else:
+        base = Path(__file__).resolve().parent.parent / "assets"
+    return str(base / filename)
+
+
+def _qss_url(filename: str) -> str:
+    """Return forward-slash path safe for Qt QSS url(...)."""
+    return Path(asset_path(filename)).as_posix()
+
+
+def build_palette(dark: bool = False) -> QPalette:
+    """Build explicit Qt Fusion QPalette for consistent rendering on Windows 10/11."""
     p = DARK_PALETTE if dark else LIGHT_PALETTE
     pal = QPalette()
     pal.setColor(QPalette.ColorRole.Window, QColor(p["bg"]))
@@ -60,8 +80,13 @@ def build_palette(dark: bool = True) -> QPalette:
     return pal
 
 
-def build_stylesheet(dark: bool = True) -> str:
+def build_stylesheet(dark: bool = False) -> str:
+    """Build unified-radius QSS (12px cards, 8px controls/tabs, 6px badges/checks)."""
     p = DARK_PALETTE if dark else LIGHT_PALETTE
+    check_svg = _qss_url("check_white.svg")
+    chevron_svg = _qss_url("chevron_down_dark.svg" if dark else "chevron_down_light.svg")
+    close_svg = _qss_url("close_dark.svg" if dark else "close_light.svg")
+
     return f"""
     QMainWindow, QDialog, QMessageBox {{
         background-color: {p['bg']};
@@ -93,22 +118,23 @@ def build_stylesheet(dark: bool = True) -> str:
         background-color: {p['sidebar']};
         border-top: 1px solid {p['border']};
     }}
+    /* Unified 12px Card Radius */
     QFrame#inspectorCard {{
         background-color: {p['card']};
         border: 1px solid {p['border']};
-        border-radius: 10px;
+        border-radius: 12px;
     }}
+    /* Unified 8px Segmented / Stepper Containers */
     QFrame#segmentedContainer {{
-        background-color: {p['bg']};
+        background-color: {p['input']};
         border: 1px solid {p['border']};
         border-radius: 8px;
     }}
-    QFrame#hudPill {{
-        background-color: {p['card']};
+    QFrame#stepperBox {{
+        background-color: {p['input']};
         border: 1px solid {p['border']};
-        border-radius: 16px;
+        border-radius: 8px;
     }}
-    /* Critical fix for Windows 11 white QScrollArea viewport in Dark Mode */
     QScrollArea, QScrollArea > QWidget > QWidget, QWidget#scrollBody, QFrame#inspectorFooter {{
         background-color: {p['sidebar']};
         border: none;
@@ -132,7 +158,7 @@ def build_stylesheet(dark: bool = True) -> str:
     QLabel#stepBadge {{
         background-color: {p['secondary']};
         color: {p['primary']};
-        border-radius: 5px;
+        border-radius: 6px;
         font-weight: 700;
         font-size: 11px;
         min-width: 20px;
@@ -140,11 +166,20 @@ def build_stylesheet(dark: bool = True) -> str:
         min-height: 20px;
         max-height: 20px;
     }}
+    QLabel#dropZoneLabel {{
+        color: {p['muted']};
+        font-size: 11px;
+        background-color: {p['input']};
+        border: 1.5px dashed {p['border']};
+        border-radius: 10px;
+        padding: 10px;
+    }}
+    /* Unified 8px Buttons */
     QPushButton {{
-        background-color: {p['card']};
+        background-color: {p['input']};
         color: {p['fg']};
         border: 1px solid {p['border']};
-        border-radius: 7px;
+        border-radius: 8px;
         padding: 5px 10px;
         font-weight: 500;
     }}
@@ -154,14 +189,23 @@ def build_stylesheet(dark: bool = True) -> str:
     }}
     QPushButton:disabled {{
         color: {p['muted']};
-        background-color: {p['bg']};
+        background-color: {p['input']};
         border-color: {p['border']};
+    }}
+    QPushButton#brandBtn {{
+        background-color: transparent;
+        border: none;
+        border-radius: 8px;
+        padding: 2px 6px;
+    }}
+    QPushButton#brandBtn:hover {{
+        background-color: {p['secondary']};
     }}
     QPushButton#primaryBtn {{
         background-color: {p['primary']};
         color: {p['primary_fg']};
         border: none;
-        border-radius: 9px;
+        border-radius: 8px;
         padding: 9px 14px;
         font-weight: 600;
         font-size: 13px;
@@ -178,7 +222,7 @@ def build_stylesheet(dark: bool = True) -> str:
         color: {p['muted']};
         border: none;
         border-radius: 6px;
-        padding: 4px 11px;
+        padding: 4px 10px;
         font-weight: 500;
     }}
     QPushButton#segBtn:hover {{
@@ -198,6 +242,7 @@ def build_stylesheet(dark: bool = True) -> str:
     QPushButton#ghostBtn {{
         background-color: transparent;
         border: 1px solid transparent;
+        border-radius: 8px;
         color: {p['muted']};
         padding: 4px 8px;
     }}
@@ -206,70 +251,135 @@ def build_stylesheet(dark: bool = True) -> str:
         color: {p['fg']};
     }}
     QPushButton#addTabBtn {{
-        background-color: {p['card']};
+        background-color: {p['input']};
         border: 1px solid {p['border']};
-        border-radius: 6px;
+        border-radius: 8px;
         color: {p['fg']};
-        font-size: 14px;
+        font-size: 15px;
         font-weight: 700;
         padding: 0px;
     }}
     QPushButton#addTabBtn:hover {{
-        background-color: {p['secondary']};
+        background-color: {p['primary']};
+        color: {p['primary_fg']};
         border-color: {p['primary']};
     }}
+    /* Crisp, bold +/- stepper buttons for Ratio and Zoom */
+    QPushButton#stepLeftBtn {{
+        background-color: {p['secondary']};
+        color: {p['fg']};
+        border: none;
+        border-right: 1px solid {p['border']};
+        border-top-left-radius: 7px;
+        border-bottom-left-radius: 7px;
+        border-top-right-radius: 0px;
+        border-bottom-right-radius: 0px;
+        font-size: 15px;
+        font-weight: 700;
+        padding: 0px;
+    }}
+    QPushButton#stepRightBtn {{
+        background-color: {p['secondary']};
+        color: {p['fg']};
+        border: none;
+        border-left: 1px solid {p['border']};
+        border-top-right-radius: 7px;
+        border-bottom-right-radius: 7px;
+        border-top-left-radius: 0px;
+        border-bottom-left-radius: 0px;
+        font-size: 15px;
+        font-weight: 700;
+        padding: 0px;
+    }}
+    QPushButton#stepLeftBtn:hover, QPushButton#stepRightBtn:hover {{
+        background-color: {p['primary']};
+        color: {p['primary_fg']};
+    }}
+    /* Modern Rounded Tabs with Clean SVG Close Button (replaces Qt orange square) */
     QTabBar {{
         background-color: {p['sidebar']};
     }}
     QTabBar::tab {{
-        background-color: {p['sidebar']};
+        background-color: transparent;
         color: {p['muted']};
-        border-right: 1px solid {p['border']};
-        border-top: 2px solid transparent;
-        padding: 7px 12px;
-        min-width: 110px;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        margin: 4px 2px 4px 4px;
+        padding: 5px 10px;
+        min-width: 115px;
         max-width: 230px;
     }}
     QTabBar::tab:hover {{
-        background-color: {p['card']};
+        background-color: {p['secondary']};
         color: {p['fg']};
     }}
     QTabBar::tab:selected {{
         background-color: {p['content']};
         color: {p['fg']};
         font-weight: 600;
+        border: 1px solid {p['border']};
         border-top: 2px solid {p['primary']};
     }}
-    QComboBox, QDoubleSpinBox, QLineEdit {{
-        background-color: {p['bg']};
+    QTabBar::close-button {{
+        image: url("{close_svg}");
+        subcontrol-position: right;
+        border-radius: 4px;
+        padding: 2px;
+        width: 14px;
+        height: 14px;
+    }}
+    QTabBar::close-button:hover {{
+        background-color: {p['secondary']};
+    }}
+    /* Unified 8px Inputs & Dropdowns with Crisp SVG Chevron */
+    QComboBox, QLineEdit {{
+        background-color: {p['input']};
         color: {p['fg']};
         border: 1px solid {p['border']};
-        border-radius: 7px;
+        border-radius: 8px;
         padding: 4px 8px;
         min-height: 24px;
     }}
-    QComboBox:focus, QDoubleSpinBox:focus, QLineEdit:focus {{
+    QComboBox:focus, QLineEdit:focus {{
         border-color: {p['primary']};
     }}
     QComboBox::drop-down {{
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
+        width: 22px;
         border: none;
-        width: 20px;
+    }}
+    QComboBox::down-arrow {{
+        image: url("{chevron_svg}");
+        width: 12px;
+        height: 12px;
     }}
     QComboBox QAbstractItemView {{
         background-color: {p['card']};
         color: {p['fg']};
         border: 1px solid {p['border']};
+        border-radius: 8px;
         selection-background-color: {p['primary']};
         selection-color: {p['primary_fg']};
     }}
-    QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
-        background-color: {p['secondary']};
-        border-left: 1px solid {p['border']};
-        width: 16px;
+    /* Borderless inner spinbox inside stepperBox */
+    QDoubleSpinBox#stepperSpin {{
+        background-color: transparent;
+        color: {p['fg']};
+        border: none;
+        padding: 2px 4px;
+        font-family: Consolas, monospace;
+        font-weight: 600;
     }}
-    QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
-        background-color: {p['primary']};
+    QDoubleSpinBox {{
+        background-color: {p['input']};
+        color: {p['fg']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
+        padding: 4px 8px;
+        min-height: 24px;
     }}
+    /* Crisp Checkboxes with White SVG Tick */
     QCheckBox {{
         spacing: 8px;
         color: {p['fg']};
@@ -278,9 +388,9 @@ def build_stylesheet(dark: bool = True) -> str:
     QCheckBox::indicator {{
         width: 16px;
         height: 16px;
-        border-radius: 4px;
+        border-radius: 5px;
         border: 1.5px solid {p['muted']};
-        background-color: {p['bg']};
+        background-color: {p['input']};
     }}
     QCheckBox::indicator:hover {{
         border-color: {p['primary']};
@@ -288,6 +398,7 @@ def build_stylesheet(dark: bool = True) -> str:
     QCheckBox::indicator:checked {{
         background-color: {p['primary']};
         border-color: {p['primary']};
+        image: url("{check_svg}");
     }}
     QMenu {{
         background-color: {p['card']};
@@ -298,14 +409,14 @@ def build_stylesheet(dark: bool = True) -> str:
     }}
     QMenu::item {{
         padding: 6px 14px;
-        border-radius: 5px;
+        border-radius: 6px;
     }}
     QMenu::item:selected {{
         background-color: {p['primary']};
         color: {p['primary_fg']};
     }}
     QSlider::groove:horizontal {{
-        height: 4px;
+        height: 5px;
         background: {p['border']};
         border-radius: 2px;
     }}
@@ -318,19 +429,19 @@ def build_stylesheet(dark: bool = True) -> str:
         border: 2px solid {p['card']};
         width: 14px;
         height: 14px;
-        margin: -6px 0;
+        margin: -5px 0;
         border-radius: 8px;
     }}
     QProgressBar {{
-        background-color: {p['bg']};
+        background-color: {p['input']};
         border: 1px solid {p['border']};
-        border-radius: 5px;
+        border-radius: 6px;
         height: 8px;
         text-align: center;
     }}
     QProgressBar::chunk {{
         background-color: {p['primary']};
-        border-radius: 4px;
+        border-radius: 5px;
     }}
     QScrollBar:vertical {{
         background: transparent;
@@ -353,23 +464,46 @@ def build_stylesheet(dark: bool = True) -> str:
         background: {p['border']};
         border-radius: 3px;
     }}
+    /* Clean Single-Pill Sidebar Tree (eliminates double-border branch artifact!) */
     QTreeWidget {{
         background-color: {p['sidebar']};
         color: {p['fg']};
         border: none;
         outline: none;
     }}
+    QTreeWidget::branch {{
+        background-color: transparent;
+        border: none;
+    }}
+    QTreeWidget::branch:selected, QTreeWidget::branch:hover {{
+        background-color: transparent;
+        border: none;
+    }}
     QTreeWidget::item {{
-        padding: 4px 6px;
-        border-radius: 6px;
+        padding: 5px 8px;
+        margin: 2px 2px;
+        border-radius: 8px;
+        border: 1px solid transparent;
     }}
     QTreeWidget::item:hover {{
         background-color: {p['secondary']};
     }}
     QTreeWidget::item:selected {{
         background-color: {p['card']};
-        border: 1px solid {p['primary']};
+        border: 1.5px solid {p['primary']};
         color: {p['fg']};
+    }}
+    QTreeWidget::indicator {{
+        width: 15px;
+        height: 15px;
+        border-radius: 4px;
+        border: 1.5px solid {p['muted']};
+        background-color: {p['input']};
+    }}
+    QTreeWidget::indicator:checked {{
+        background-color: {p['primary']};
+        border-color: {p['primary']};
+        image: url("{check_svg}");
     }}
     QToolTip {{
         background-color: {p['card']};

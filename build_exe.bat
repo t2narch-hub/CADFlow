@@ -41,6 +41,8 @@ pyinstaller ^
     --onefile ^
     --distpath "." ^
     --name "CADFlow" ^
+    --icon "app\assets\logo.ico" ^
+    --add-data "app\assets;app\assets" ^
     --collect-submodules "pikepdf" ^
     --collect-data "pikepdf" ^
     --collect-submodules "ezdxf" ^

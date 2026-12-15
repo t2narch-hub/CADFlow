@@ -106,13 +106,21 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     assert win.inspector.get_output_dir() == str(out_dir)
     assert win.inspector.get_export_options().output_dir == str(out_dir)
 
-    # Test EN <-> VI language toggle & Dark <-> Light theme toggle
+    # Default must be Light Mode + Author credit present
+    assert win._dark_theme is False
+    assert "Tu Thanh Nhan" in win.lbl_author.text()
+
+    # Verify Ratio +/- stepper updates scale cleanly
+    win.inspector._nudge_scale(1)
+    assert win.inspector.spin_scale.value() > 100.0
+
+    # Test EN <-> VI language toggle & Light <-> Dark Grey theme toggle
     win._toggle_lang()
     assert win._lang == "vi"
-    win._toggle_theme()
-    assert win._dark_theme is False
-    win._toggle_theme()
+    win._set_theme(True)
     assert win._dark_theme is True
+    win._set_theme(False)
+    assert win._dark_theme is False
 
     # Close a tab cleanly
     win._on_tab_close_requested(2)

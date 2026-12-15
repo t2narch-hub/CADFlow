@@ -60,7 +60,7 @@ class PdfPreviewCanvas(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(320, 240)
 
-        self._dark_theme: bool = True
+        self._dark_theme: bool = False
         self._page: Optional[PageConfig] = None
         self._view_mode: str = "highlight"
         self._preview_dpi: int = 300
@@ -486,7 +486,7 @@ class PdfPreviewCanvas(QWidget):
             QPainter.RenderHint.SmoothPixmapTransform, not self._is_panning
         )
 
-        bg_color = QColor("#0a0d14") if self._dark_theme else QColor("#edf1f7")
+        bg_color = QColor("#26292e") if self._dark_theme else QColor("#e8ecf1")
         painter.fillRect(self.rect(), bg_color)
 
         if self._page is None:
@@ -508,7 +508,7 @@ class PdfPreviewCanvas(QWidget):
 
         # Drop shadow & crisp paper frame
         shadow_rect = sheet_rect.adjusted(4, 6, 4, 6)
-        painter.fillRect(shadow_rect, QColor(0, 0, 0, 90 if self._dark_theme else 35))
+        painter.fillRect(shadow_rect, QColor(0, 0, 0, 75 if self._dark_theme else 30))
         painter.fillRect(sheet_rect, Qt.GlobalColor.white)
 
         if pm is not None:
@@ -531,7 +531,7 @@ class PdfPreviewCanvas(QWidget):
                 QRectF(self._hq_tile_pixmap.rect()),
             )
 
-        painter.setPen(QPen(QColor("#334155" if self._dark_theme else "#cbd5e1"), 1))
+        painter.setPen(QPen(QColor("#525964" if self._dark_theme else "#cbd5e1"), 1))
         painter.drawRect(sheet_rect)
 
         # Pre-cached Highlight Removed Overlay (fast viewport-culled loop)
@@ -550,22 +550,23 @@ class PdfPreviewCanvas(QWidget):
                 painter.drawRect(QRectF(sx0, sy0, max(sx1 - sx0, 2.0), max(sy1 - sy0, 2.0)))
 
         # Pick 2 Points overlay + Osnap + 60fps Loupe
+        accent = QColor("#3b84d4" if self._dark_theme else "#2f75c3")
         if self._pick_active:
             active_pt = self._snapped_pt or self._hover_pt
             if self._pick_pts and active_pt is not None:
                 p1x, p1y = self._world_to_screen(*self._pick_pts[0])
                 p2x, p2y = self._world_to_screen(*active_pt)
-                pen = QPen(QColor("#6366f1"), 2.0, Qt.PenStyle.DashLine)
+                pen = QPen(accent, 2.0, Qt.PenStyle.DashLine)
                 painter.setPen(pen)
                 painter.drawLine(QPointF(p1x, p1y), QPointF(p2x, p2y))
 
-                painter.setBrush(QBrush(QColor("#6366f1")))
+                painter.setBrush(QBrush(accent))
                 painter.setPen(QPen(Qt.GlobalColor.white, 1.5))
                 painter.drawEllipse(QPointF(p1x, p1y), 5.0, 5.0)
 
             if active_pt is not None:
                 ax, ay = self._world_to_screen(*active_pt)
-                cross_pen = QPen(QColor(99, 102, 241, 130), 1.0)
+                cross_pen = QPen(QColor(accent.red(), accent.green(), accent.blue(), 140), 1.0)
                 painter.setPen(cross_pen)
                 painter.drawLine(QPointF(ax, 0), QPointF(ax, self.height()))
                 painter.drawLine(QPointF(0, ay), QPointF(self.width(), ay))
@@ -594,6 +595,7 @@ class PdfPreviewCanvas(QWidget):
         if lx < 10:
             return
 
+        accent = QColor("#3b84d4" if self._dark_theme else "#2f75c3")
         loupe_rect = QRectF(lx, ly, size, size)
         painter.save()
 
@@ -650,7 +652,7 @@ class PdfPreviewCanvas(QWidget):
         # Loupe crosshair & Osnap square
         cx = lx + size / 2.0
         cy = ly + size / 2.0
-        color = QColor("#22c55e") if self._snapped_pt is not None else QColor("#6366f1")
+        color = QColor("#22c55e") if self._snapped_pt is not None else accent
         painter.setPen(QPen(color, 1.2))
         painter.drawLine(QPointF(cx, ly), QPointF(cx, ly + size))
         painter.drawLine(QPointF(lx, cy), QPointF(lx + size, cy))
@@ -662,16 +664,16 @@ class PdfPreviewCanvas(QWidget):
         painter.restore()
 
         # Loupe ring + OSNAP badge
-        painter.setPen(QPen(QColor("#6366f1"), 2.2))
+        painter.setPen(QPen(accent, 2.2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(loupe_rect)
 
         badge_text = "OSNAP: LOCKED" if self._snapped_pt is not None else "FREE CURSOR"
         badge_rect = QRectF(lx + 6, ly + size + 6, size - 12, 20)
-        painter.setBrush(QBrush(QColor(17, 22, 34, 230)))
-        painter.setPen(QPen(QColor("#2a354d"), 1))
+        painter.setBrush(QBrush(QColor(51, 55, 61, 235)))
+        painter.setPen(QPen(QColor("#525964"), 1))
         painter.drawRoundedRect(badge_rect, 8, 8)
-        painter.setPen(QColor("#22c55e") if self._snapped_pt is not None else QColor("#94a3b8"))
+        painter.setPen(QColor("#34d399") if self._snapped_pt is not None else QColor("#cbd5e1"))
         font = QFont("Consolas", 8)
         font.setBold(True)
         painter.setFont(font)

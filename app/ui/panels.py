@@ -185,12 +185,9 @@ class FilesPagesPanel(QFrame):
 
         # Drop hint footer
         self.lbl_drop = QLabel()
-        self.lbl_drop.setObjectName("mutedLabel")
+        self.lbl_drop.setObjectName("dropZoneLabel")
         self.lbl_drop.setWordWrap(True)
         self.lbl_drop.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_drop.setStyleSheet(
-            "border: 1px dashed #334155; border-radius: 8px; padding: 10px;"
-        )
         layout.addWidget(self.lbl_drop)
 
         self.retranslate("en")
@@ -446,13 +443,38 @@ class InspectorPanel(QFrame):
         scale_col2 = QVBoxLayout()
         self.lbl_ratio = QLabel()
         self.lbl_ratio.setObjectName("mutedLabel")
+        stepper_box = QFrame()
+        stepper_box.setObjectName("stepperBox")
+        stepper_box.setFixedHeight(32)
+        st_l = QHBoxLayout(stepper_box)
+        st_l.setContentsMargins(0, 0, 0, 0)
+        st_l.setSpacing(0)
+
+        self.btn_scale_minus = QPushButton("−")
+        self.btn_scale_minus.setObjectName("stepLeftBtn")
+        self.btn_scale_minus.setFixedSize(28, 30)
+        self.btn_scale_minus.clicked.connect(lambda: self._nudge_scale(-1))
+
         self.spin_scale = QDoubleSpinBox()
+        self.spin_scale.setObjectName("stepperSpin")
+        self.spin_scale.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self.spin_scale.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spin_scale.setRange(0.01, 100000.0)
         self.spin_scale.setDecimals(2)
         self.spin_scale.setValue(100.0)
         self.spin_scale.valueChanged.connect(self._on_spin_scale_changed)
+
+        self.btn_scale_plus = QPushButton("+")
+        self.btn_scale_plus.setObjectName("stepRightBtn")
+        self.btn_scale_plus.setFixedSize(28, 30)
+        self.btn_scale_plus.clicked.connect(lambda: self._nudge_scale(1))
+
+        st_l.addWidget(self.btn_scale_minus)
+        st_l.addWidget(self.spin_scale, 1)
+        st_l.addWidget(self.btn_scale_plus)
+
         scale_col2.addWidget(self.lbl_ratio)
-        scale_col2.addWidget(self.spin_scale)
+        scale_col2.addWidget(stepper_box)
 
         scale_row.addLayout(scale_col1)
         scale_row.addLayout(scale_col2)
@@ -799,6 +821,12 @@ class InspectorPanel(QFrame):
         self.combo_scale.setCurrentIndex(idx if idx >= 0 else self.combo_scale.count() - 1)
         self._syncing = False
         self.scale_changed.emit()
+
+    def _nudge_scale(self, direction: int) -> None:
+        cur = self.spin_scale.value()
+        step = 50.0 if cur >= 200.0 else (10.0 if cur >= 50.0 else 5.0)
+        new_val = max(1.0, round(cur + direction * step, 2))
+        self.spin_scale.setValue(new_val)
 
     def _choose_output_dir(self) -> None:
         start = self._output_dir or (

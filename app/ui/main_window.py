@@ -5,18 +5,21 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
+    QIcon,
     QKeySequence,
+    QPixmap,
     QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -30,13 +33,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app import __author__, __version__
 from app.core.batch_runner import run_export_batch
 from app.core.pdf_analyzer import analyze_pdf
 from app.i18n import tr
 from app.models import ExportOptions, ExportPageReport, PageConfig
 from app.ui.panels import FilesPagesPanel, InspectorPanel, PickScaleDialog
 from app.ui.pdf_canvas import CameraState, PdfPreviewCanvas
-from app.ui.theme import build_palette, build_stylesheet
+from app.ui.theme import asset_path, build_palette, build_stylesheet
 
 
 class _ExportWorker(QThread):
@@ -68,7 +72,11 @@ class MainWindow(QMainWindow):
         self.resize(1380, 840)
 
         self._lang: str = "en"
-        self._dark_theme: bool = True
+        self._dark_theme: bool = False  # Default to Light Mode
+
+        logo_file = asset_path("logo.png")
+        if Path(logo_file).is_file():
+            self.setWindowIcon(QIcon(logo_file))
 
         self._pages: List[PageConfig] = []
         self._pages_by_id: Dict[str, PageConfig] = {}
@@ -98,16 +106,21 @@ class MainWindow(QMainWindow):
         # ---- TOP STUDIO HEADER BAR ----
         header = QFrame()
         header.setObjectName("topHeader")
-        header.setFixedHeight(48)
+        header.setFixedHeight(50)
         hl = QHBoxLayout(header)
         hl.setContentsMargins(12, 6, 12, 6)
         hl.setSpacing(8)
 
-        brand = QLabel("CADFlow")
-        brand.setStyleSheet("font-size: 14px; font-weight: 700; letter-spacing: -0.2px;")
-        ver_badge = QLabel("v1.0")
-        ver_badge.setObjectName("mutedLabel")
-        ver_badge.setStyleSheet("font-family: Consolas, monospace;")
+        # Brand button with AI-generated logo (clicks open About dialog with Author credit)
+        self.btn_brand = QPushButton(f"  CADFlow  v{__version__[:3]}")
+        self.btn_brand.setObjectName("brandBtn")
+        self.btn_brand.setStyleSheet("font-size: 13px; font-weight: 700;")
+        logo_file = asset_path("logo.png")
+        if Path(logo_file).is_file():
+            self.btn_brand.setIcon(QIcon(logo_file))
+            self.btn_brand.setIconSize(QSize(26, 26))
+        self.btn_brand.setToolTip(f"CADFlow v{__version__} — Author: {__author__}")
+        self.btn_brand.clicked.connect(self._show_about_dialog)
 
         self.btn_open_pdf = QPushButton()
         self.btn_open_pdf.clicked.connect(self._on_open_pdfs)
@@ -115,9 +128,8 @@ class MainWindow(QMainWindow):
         self.btn_add_folder.setObjectName("ghostBtn")
         self.btn_add_folder.clicked.connect(self._on_add_folder)
 
-        hl.addWidget(brand)
-        hl.addWidget(ver_badge)
-        hl.addSpacing(8)
+        hl.addWidget(self.btn_brand)
+        hl.addSpacing(6)
         hl.addWidget(self.btn_open_pdf)
         hl.addWidget(self.btn_add_folder)
         hl.addStretch(1)
@@ -139,12 +151,27 @@ class MainWindow(QMainWindow):
         hl.addWidget(seg_box)
         hl.addStretch(1)
 
-        self.btn_theme = QPushButton("Dark")
-        self.btn_theme.clicked.connect(self._toggle_theme)
+        # Segmented Light / Dark Grey switcher
+        theme_box = QFrame()
+        theme_box.setObjectName("segmentedContainer")
+        thl = QHBoxLayout(theme_box)
+        thl.setContentsMargins(2, 2, 2, 2)
+        thl.setSpacing(2)
+        self.btn_light = QPushButton("Light")
+        self.btn_light.setObjectName("segBtn")
+        self.btn_light.setProperty("active", True)
+        self.btn_light.clicked.connect(lambda: self._set_theme(False))
+        self.btn_dark = QPushButton("Dark Grey")
+        self.btn_dark.setObjectName("segBtn")
+        self.btn_dark.setProperty("active", False)
+        self.btn_dark.clicked.connect(lambda: self._set_theme(True))
+        thl.addWidget(self.btn_light)
+        thl.addWidget(self.btn_dark)
+
         self.btn_lang = QPushButton("EN")
         self.btn_lang.setStyleSheet("font-family: Consolas, monospace; font-weight: 700;")
         self.btn_lang.clicked.connect(self._toggle_lang)
-        hl.addWidget(self.btn_theme)
+        hl.addWidget(theme_box)
         hl.addWidget(self.btn_lang)
 
         root_layout.addWidget(header)
@@ -169,10 +196,10 @@ class MainWindow(QMainWindow):
         # Multi-tab bar strip
         tab_strip = QFrame()
         tab_strip.setObjectName("tabStripBar")
-        tab_strip.setFixedHeight(36)
+        tab_strip.setFixedHeight(40)
         tl = QHBoxLayout(tab_strip)
-        tl.setContentsMargins(0, 0, 6, 0)
-        tl.setSpacing(0)
+        tl.setContentsMargins(4, 0, 8, 0)
+        tl.setSpacing(4)
 
         self.tab_bar = QTabBar()
         self.tab_bar.setTabsClosable(True)
@@ -185,7 +212,7 @@ class MainWindow(QMainWindow):
 
         self.btn_add_tab = QPushButton("+")
         self.btn_add_tab.setObjectName("addTabBtn")
-        self.btn_add_tab.setFixedSize(26, 26)
+        self.btn_add_tab.setFixedSize(28, 28)
         self.btn_add_tab.clicked.connect(self._show_add_tab_menu)
         tl.addWidget(self.btn_add_tab)
 
@@ -216,13 +243,13 @@ class MainWindow(QMainWindow):
         self.canvas.pick_step_changed.connect(self._on_pick_step_changed)
         center_layout.addWidget(self.canvas, 1)
 
-        # Bottom Canvas HUD Strip (Sheet Info / Preview DPI / Zoom / Fit)
+        # Bottom Canvas HUD Strip (Sheet Info / Preview DPI / Unified Zoom Stepper / Fit)
         hud_bar = QFrame()
         hud_bar.setObjectName("statusBarFrame")
-        hud_bar.setFixedHeight(36)
+        hud_bar.setFixedHeight(40)
         hudl = QHBoxLayout(hud_bar)
         hudl.setContentsMargins(12, 4, 12, 4)
-        hudl.setSpacing(6)
+        hudl.setSpacing(8)
 
         self.lbl_sheet_info = QLabel("—")
         self.lbl_sheet_info.setStyleSheet("font-family: Consolas, monospace;")
@@ -230,30 +257,44 @@ class MainWindow(QMainWindow):
         hudl.addStretch()
 
         self.combo_dpi = QComboBox()
-        self.combo_dpi.setFixedHeight(26)
-        self.combo_dpi.setFixedWidth(92)
+        self.combo_dpi.setFixedHeight(28)
+        self.combo_dpi.setFixedWidth(96)
         for dpi in (150, 300, 450):
             self.combo_dpi.addItem(f"{dpi} DPI", dpi)
         self.combo_dpi.setCurrentIndex(1)  # Default 300 DPI
         self.combo_dpi.currentIndexChanged.connect(self._on_dpi_changed)
         hudl.addWidget(self.combo_dpi)
 
-        btn_zout = QPushButton("−")
-        btn_zout.setFixedSize(26, 26)
-        btn_zout.clicked.connect(lambda: self.canvas.zoom_by(1 / 1.25))
-        self.lbl_zoom = QLabel("100%")
-        self.lbl_zoom.setStyleSheet("font-family: Consolas, monospace; min-width: 46px;")
-        self.lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        btn_zin = QPushButton("+")
-        btn_zin.setFixedSize(26, 26)
-        btn_zin.clicked.connect(lambda: self.canvas.zoom_by(1.25))
-        self.btn_fit = QPushButton()
-        self.btn_fit.setFixedHeight(26)
-        self.btn_fit.clicked.connect(self.canvas.fit_to_view)
+        # Crisp unified Zoom Stepper (- | 100% | +)
+        zoom_box = QFrame()
+        zoom_box.setObjectName("stepperBox")
+        zoom_box.setFixedHeight(28)
+        zl = QHBoxLayout(zoom_box)
+        zl.setContentsMargins(0, 0, 0, 0)
+        zl.setSpacing(0)
 
-        hudl.addWidget(btn_zout)
-        hudl.addWidget(self.lbl_zoom)
-        hudl.addWidget(btn_zin)
+        btn_zout = QPushButton("−")
+        btn_zout.setObjectName("stepLeftBtn")
+        btn_zout.setFixedSize(28, 26)
+        btn_zout.clicked.connect(lambda: self.canvas.zoom_by(1 / 1.25))
+
+        self.lbl_zoom = QLabel("100%")
+        self.lbl_zoom.setStyleSheet("font-family: Consolas, monospace; min-width: 50px;")
+        self.lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        btn_zin = QPushButton("+")
+        btn_zin.setObjectName("stepRightBtn")
+        btn_zin.setFixedSize(28, 26)
+        btn_zin.clicked.connect(lambda: self.canvas.zoom_by(1.25))
+
+        zl.addWidget(btn_zout)
+        zl.addWidget(self.lbl_zoom)
+        zl.addWidget(btn_zin)
+        hudl.addWidget(zoom_box)
+
+        self.btn_fit = QPushButton()
+        self.btn_fit.setFixedHeight(28)
+        self.btn_fit.clicked.connect(self.canvas.fit_to_view)
         hudl.addWidget(self.btn_fit)
         center_layout.addWidget(hud_bar)
 
@@ -271,7 +312,7 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(body, 1)
 
-        # ---- BOTTOM STATUS BAR ----
+        # ---- BOTTOM STATUS BAR (WITH AUTHOR CREDIT) ----
         status = QFrame()
         status.setObjectName("statusBarFrame")
         status.setFixedHeight(28)
@@ -279,11 +320,14 @@ class MainWindow(QMainWindow):
         stl.setContentsMargins(12, 2, 12, 2)
         self.lbl_status = QLabel()
         self.lbl_status.setObjectName("mutedLabel")
+        self.lbl_author = QLabel(f"  |  Author: {__author__}")
+        self.lbl_author.setStyleSheet("font-weight: 600; font-size: 11px;")
         self.lbl_coords = QLabel("X: 0.0 mm   Y: 0.0 mm")
         self.lbl_coords.setStyleSheet("font-family: Consolas, monospace;")
         self.lbl_scale_status = QLabel("1:100 (mm)")
         self.lbl_scale_status.setStyleSheet("font-family: Consolas, monospace; font-weight: 600;")
         stl.addWidget(self.lbl_status)
+        stl.addWidget(self.lbl_author)
         stl.addStretch()
         stl.addWidget(self.lbl_coords)
         stl.addSpacing(14)
@@ -292,14 +336,69 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(root)
 
-    # ---- Theme & Localization ----
+    # ---- Theme, About & Localization ----
     def _apply_theme(self) -> None:
         app = QApplication.instance()
         if app is not None:
             app.setPalette(build_palette(self._dark_theme))
             app.setStyleSheet(build_stylesheet(self._dark_theme))
         self.canvas.set_dark_theme(self._dark_theme)
-        self.btn_theme.setText("Dark" if self._dark_theme else "Light")
+        self.btn_light.setProperty("active", not self._dark_theme)
+        self.btn_dark.setProperty("active", self._dark_theme)
+        for b in (self.btn_light, self.btn_dark):
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _set_theme(self, dark: bool) -> None:
+        self._dark_theme = dark
+        self._apply_theme()
+
+    def _toggle_theme(self) -> None:
+        self._dark_theme = not self._dark_theme
+        self._apply_theme()
+
+    def _show_about_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("About CADFlow")
+        dlg.setFixedWidth(320)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 20, 20, 18)
+        lay.setSpacing(10)
+
+        logo_lbl = QLabel()
+        logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo_file = asset_path("logo.png")
+        if Path(logo_file).is_file():
+            pm = QPixmap(logo_file).scaled(
+                76,
+                76,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            logo_lbl.setPixmap(pm)
+        lay.addWidget(logo_lbl)
+
+        title = QLabel(f"CADFlow v{__version__}")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("font-size: 16px; font-weight: 700;")
+        lay.addWidget(title)
+
+        sub = QLabel("Construction PDF Solid Hatch Cleaner & 1:1 CAD Exporter")
+        sub.setObjectName("mutedLabel")
+        sub.setWordWrap(True)
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(sub)
+
+        author_lbl = QLabel(f"Author: {__author__}")
+        author_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        author_lbl.setStyleSheet("font-size: 13px; font-weight: 700; padding: 6px;")
+        lay.addWidget(author_lbl)
+
+        btn_ok = QPushButton("OK")
+        btn_ok.setObjectName("primaryBtn")
+        btn_ok.clicked.connect(dlg.accept)
+        lay.addWidget(btn_ok)
+        dlg.exec()
 
     def _on_dpi_changed(self) -> None:
         dpi = self.combo_dpi.currentData()
@@ -309,10 +408,6 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self.canvas.close_caches()
         super().closeEvent(event)
-
-    def _toggle_theme(self) -> None:
-        self._dark_theme = not self._dark_theme
-        self._apply_theme()
 
     def _toggle_lang(self) -> None:
         self._lang = "vi" if self._lang == "en" else "en"
@@ -560,13 +655,14 @@ class MainWindow(QMainWindow):
         self._update_active_page_readouts()
 
     def _on_pick_step_changed(self, step: int) -> None:
+        accent = "#3b84d4" if self._dark_theme else "#2f75c3"
         if step == 1:
             self.lbl_banner.setText(tr(self._lang, "pick_step1"))
-            self.lbl_banner.setStyleSheet("color: #6366f1; font-weight: 600;")
+            self.lbl_banner.setStyleSheet(f"color: {accent}; font-weight: 600;")
             self.btn_banner_cancel.setVisible(True)
         elif step == 2:
             self.lbl_banner.setText(tr(self._lang, "pick_step2"))
-            self.lbl_banner.setStyleSheet("color: #6366f1; font-weight: 600;")
+            self.lbl_banner.setStyleSheet(f"color: {accent}; font-weight: 600;")
             self.btn_banner_cancel.setVisible(True)
         else:
             self.btn_banner_cancel.setVisible(False)
