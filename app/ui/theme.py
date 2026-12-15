@@ -543,19 +543,20 @@ def build_stylesheet(dark: bool = False) -> str:
         background: {p['border']};
         border-radius: 3px;
     }}
-    /* Clean Single-Pill Sidebar Tree (eliminates double-border branch artifact!) */
+    /* Clean Single-Pill Sidebar Tree (eliminates blue branch gutter artifact!) */
     QTreeWidget {{
         background-color: {p['sidebar']};
         color: {p['fg']};
         border: none;
         outline: none;
+        show-decoration-selected: 0;
     }}
     QTreeWidget::branch {{
-        background-color: transparent;
+        background-color: {p['sidebar']};
         border: none;
     }}
-    QTreeWidget::branch:selected, QTreeWidget::branch:hover {{
-        background-color: transparent;
+    QTreeWidget::branch:selected, QTreeWidget::branch:hover, QTreeWidget::branch:active {{
+        background-color: {p['sidebar']};
         border: none;
     }}
     QTreeWidget::item {{

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtCore import QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -145,7 +145,11 @@ class FilesPagesPanel(QFrame):
 
         self._lang = "en"
         self._pages: List[PageConfig] = []
+        self._pages_by_id: Dict[str, PageConfig] = {}
+        self._items_by_id: Dict[str, QTreeWidgetItem] = {}
+        self._structure_key: Tuple[str, ...] = ()
         self._building = False
+        self._suppress_click_pid: Optional[str] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -175,10 +179,13 @@ class FilesPagesPanel(QFrame):
         sel_row.addStretch()
         layout.addLayout(sel_row)
 
-        # Tree
+        # Tree (persistent items — never destroyed inside itemChanged/itemClicked!)
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
-        self.tree.setIndentation(14)
+        self.tree.setIndentation(12)
+        self.tree.setRootIsDecorated(False)
+        self.tree.setItemsExpandable(False)
+        self.tree.setExpandsOnDoubleClick(False)
         self.tree.itemClicked.connect(self._on_item_clicked)
         self.tree.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.tree, 1)
@@ -199,63 +206,121 @@ class FilesPagesPanel(QFrame):
         self.btn_none.setText(tr(lang, "select_none"))
         self.lbl_drop.setText(tr(lang, "drop_hint"))
 
+    @staticmethod
+    def _format_page_label(p: PageConfig, open_tab_ids: Set[str]) -> str:
+        dot = "● " if p.page_id in open_tab_ids else ""
+        scan_tag = "  ⚠ SCAN" if p.is_scan else f"  1:{p.scale.scale_denominator:g}"
+        return (
+            f"{dot}P{p.page_index + 1} · {p.sheet_name} "
+            f"({p.width_mm:.0f}×{p.height_mm:.0f}){scan_tag}"
+        )
+
+    def _update_count_label(self) -> None:
+        selected_count = sum(1 for p in self._pages if p.selected)
+        self.lbl_count.setText(f"{selected_count} / {len(self._pages)}")
+
     def rebuild(
         self,
         pages: Sequence[PageConfig],
         active_page_id: Optional[str],
         open_tab_ids: Set[str],
     ) -> None:
+        """Sync sidebar tree with current pages.
+
+        Updates existing QTreeWidgetItems in-place whenever the loaded page list is unchanged,
+        completely preventing Qt use-after-free crashes when called during itemChanged/itemClicked.
+        """
         self._pages = list(pages)
+        self._pages_by_id = {p.page_id: p for p in self._pages}
+        new_key = tuple(p.page_id for p in self._pages)
+
         self._building = True
-        self.tree.clear()
+        self.tree.blockSignals(True)
+        try:
+            self._update_count_label()
 
-        grouped: Dict[str, List[PageConfig]] = {}
-        for p in self._pages:
-            grouped.setdefault(p.pdf_path, []).append(p)
+            if new_key != self._structure_key:
+                # Loaded file/page set changed: build tree structure fresh
+                self.tree.clear()
+                self._items_by_id.clear()
+                self._structure_key = new_key
 
-        selected_count = sum(1 for p in self._pages if p.selected)
-        self.lbl_count.setText(f"{selected_count} / {len(self._pages)}")
+                grouped: Dict[str, List[PageConfig]] = {}
+                for p in self._pages:
+                    grouped.setdefault(p.pdf_path, []).append(p)
 
-        for pdf_path, file_pages in grouped.items():
-            file_item = QTreeWidgetItem([Path(pdf_path).name])
-            file_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            file_item.setToolTip(0, pdf_path)
-            self.tree.addTopLevelItem(file_item)
+                for pdf_path, file_pages in grouped.items():
+                    file_item = QTreeWidgetItem([Path(pdf_path).name])
+                    file_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    file_item.setToolTip(0, pdf_path)
+                    self.tree.addTopLevelItem(file_item)
 
-            for p in file_pages:
-                dot = "● " if p.page_id in open_tab_ids else ""
-                scan_tag = "  ⚠ SCAN" if p.is_scan else f"  1:{p.scale.scale_denominator:g}"
-                label = (
-                    f"{dot}P{p.page_index + 1} · {p.sheet_name} "
-                    f"({p.width_mm:.0f}×{p.height_mm:.0f}){scan_tag}"
-                )
-                child = QTreeWidgetItem([label])
-                child.setData(0, Qt.ItemDataRole.UserRole, p.page_id)
-                child.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled
-                    | Qt.ItemFlag.ItemIsSelectable
-                    | Qt.ItemFlag.ItemIsUserCheckable
-                )
-                child.setCheckState(
-                    0, Qt.CheckState.Checked if p.selected else Qt.CheckState.Unchecked
-                )
-                file_item.addChild(child)
-                if p.page_id == active_page_id:
-                    child.setSelected(True)
+                    for p in file_pages:
+                        child = QTreeWidgetItem([self._format_page_label(p, open_tab_ids)])
+                        child.setData(0, Qt.ItemDataRole.UserRole, p.page_id)
+                        child.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled
+                            | Qt.ItemFlag.ItemIsSelectable
+                            | Qt.ItemFlag.ItemIsUserCheckable
+                        )
+                        child.setCheckState(
+                            0, Qt.CheckState.Checked if p.selected else Qt.CheckState.Unchecked
+                        )
+                        file_item.addChild(child)
+                        self._items_by_id[p.page_id] = child
+                        child.setSelected(p.page_id == active_page_id)
 
-            file_item.setExpanded(True)
-
-        self._building = False
+                    file_item.setExpanded(True)
+            else:
+                # Safe O(N) in-place update: never destroys QTreeWidgetItem pointers!
+                for p in self._pages:
+                    child = self._items_by_id.get(p.page_id)
+                    if child is None:
+                        continue
+                    new_label = self._format_page_label(p, open_tab_ids)
+                    if child.text(0) != new_label:
+                        child.setText(0, new_label)
+                    want_state = (
+                        Qt.CheckState.Checked if p.selected else Qt.CheckState.Unchecked
+                    )
+                    if child.checkState(0) != want_state:
+                        child.setCheckState(0, want_state)
+                    want_sel = p.page_id == active_page_id
+                    if child.isSelected() != want_sel:
+                        child.setSelected(want_sel)
+        finally:
+            self.tree.blockSignals(False)
+            self._building = False
 
     def _set_all_selected(self, value: bool) -> None:
-        for p in self._pages:
-            p.selected = value and not p.is_scan if value else False
+        self._building = True
+        self.tree.blockSignals(True)
+        try:
+            for p in self._pages:
+                p.selected = (value and not p.is_scan) if value else False
+                child = self._items_by_id.get(p.page_id)
+                if child is not None:
+                    child.setCheckState(
+                        0, Qt.CheckState.Checked if p.selected else Qt.CheckState.Unchecked
+                    )
+            self._update_count_label()
+        finally:
+            self.tree.blockSignals(False)
+            self._building = False
         self.selection_changed.emit()
+
+    def _clear_suppressed_click(self) -> None:
+        self._suppress_click_pid = None
 
     def _on_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         pid = item.data(0, Qt.ItemDataRole.UserRole)
-        if pid:
-            self.page_clicked.emit(pid)
+        if not pid:
+            return
+        if self._suppress_click_pid == pid:
+            # Click was on the checkbox itself — don't hijack active tab
+            self._suppress_click_pid = None
+            return
+        self.page_clicked.emit(pid)
 
     def _on_item_changed(self, item: QTreeWidgetItem, _col: int) -> None:
         if self._building:
@@ -264,12 +329,14 @@ class FilesPagesPanel(QFrame):
         if not pid:
             return
         checked = item.checkState(0) == Qt.CheckState.Checked
-        for p in self._pages:
-            if p.page_id == pid:
-                p.selected = checked
-                break
-        selected_count = sum(1 for p in self._pages if p.selected)
-        self.lbl_count.setText(f"{selected_count} / {len(self._pages)}")
+        page = self._pages_by_id.get(pid)
+        if page is not None:
+            if page.selected == checked:
+                return
+            page.selected = checked
+        self._suppress_click_pid = pid
+        QTimer.singleShot(0, self._clear_suppressed_click)
+        self._update_count_label()
         self.selection_changed.emit()
 
 

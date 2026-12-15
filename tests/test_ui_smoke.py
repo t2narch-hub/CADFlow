@@ -149,6 +149,27 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     win.inspector._nudge_scale(1)
     assert win.inspector.spin_scale.value() > 100.0
 
+    # Stress-test sidebar checkbox tick/untick (regression test for Qt itemChanged use-after-free crash)
+    active_before = win._active_page_id
+    other_pid = win._pages[1].page_id
+    other_item = win.left_panel._items_by_id[other_pid]
+    for i in range(20):
+        want = Qt.CheckState.Unchecked if (i % 2 == 0) else Qt.CheckState.Checked
+        other_item.setCheckState(0, want)
+        # Simulate Qt's follow-up itemClicked on the same QTreeWidgetItem pointer
+        win.left_panel._on_item_clicked(other_item, 0)
+        qapp.processEvents()
+        # Underlying QTreeWidgetItem must NEVER be destroyed during tick/untick
+        assert win.left_panel._items_by_id[other_pid] is other_item
+        assert win._active_page_id == active_before
+    # Also test All / None buttons preserve tree items
+    win.left_panel._set_all_selected(False)
+    qapp.processEvents()
+    assert win.left_panel.lbl_count.text().startswith("0 /")
+    win.left_panel._set_all_selected(True)
+    qapp.processEvents()
+    assert win.left_panel._items_by_id[other_pid] is other_item
+
     # Test EN <-> VI language toggle & Light <-> Dark Grey theme toggle
     win._toggle_lang()
     assert win._lang == "vi"

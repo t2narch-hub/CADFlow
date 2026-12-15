@@ -869,7 +869,6 @@ class MainWindow(QMainWindow):
         self.lbl_zoom.setText(f"{int(round(zoom * 100))}%")
 
     def _on_selection_changed(self) -> None:
-        self._rebuild_sidebar()
         self._update_export_count()
 
     def _update_export_count(self) -> None:
