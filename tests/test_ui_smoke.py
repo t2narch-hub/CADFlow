@@ -40,11 +40,27 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     assert win.canvas.get_preview_dpi() == 300
     assert win.combo_dpi.currentData() == 300
 
-    # Test switching view modes (Original / Highlight / Cleaned)
+    # Test switching view modes (Original / Highlight / Cleaned) with Option 2 progress feedback
     win._set_view_mode("original")
-    win._set_view_mode("highlight")
-    win._set_view_mode("cleaned")
     qapp.processEvents()
+    assert win.progress_pill.isVisible() is True
+    assert win.status_progress.isVisible() is True
+
+    win._set_view_mode("highlight")
+    qapp.processEvents()
+    assert win.progress_pill.isVisible() is True
+
+    win._set_view_mode("cleaned")
+    # Wait up to 4s for async Cleaned stream surgery + 300 DPI QImage render to complete
+    import time as _time
+    deadline = _time.monotonic() + 4.0
+    while win.canvas.is_preview_busy() and _time.monotonic() < deadline:
+        qapp.processEvents()
+        _time.sleep(0.02)
+    qapp.processEvents()
+    assert not win.canvas.is_preview_busy()
+    assert win.progress_pill.progress_bar.value() == 1000
+    assert win.status_progress.progress_bar.value() == 1000
 
     # Test middle-mouse-button pan (including while Pick 2 Points is active!)
     win.canvas.start_pick_mode()

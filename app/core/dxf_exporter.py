@@ -31,6 +31,7 @@ from app.core.geometry_utils import (
     try_fit_circle_from_beziers,
 )
 from app.core.pdf_analyzer import _extract_subpaths_from_drawing, _normalize_fill_color
+from app.core.progress import CancelCheck, SubProgressCallback, TaskCancelledError
 from app.models import (
     PT_TO_MM,
     ExportOptions,
@@ -181,11 +182,18 @@ def _add_page_to_dxf(
     options: ExportOptions,
     offset_x: float,
     ltype_cache: Dict[Tuple[float, ...], str],
+    progress_cb: Optional[SubProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
 ) -> Tuple[int, int]:
     """Export one upright PDF page into `doc.modelspace()` at 1:1 scale.
 
     Returns (entities_added, hatches_skipped).
     """
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
+    if progress_cb:
+        progress_cb(0.02, "Reading PDF vector geometry")
+
     msp = doc.modelspace()
     pt_to_cad = page_cfg.scale.pdf_pt_to_cad_units()
     page_h_pt = float(pdf_page.rect.height)
@@ -204,7 +212,18 @@ def _add_page_to_dxf(
     seg_buckets: Dict[StyleKey, List[Tuple[Point2D, Point2D]]] = defaultdict(list)
 
     drawings = pdf_page.get_drawings()
-    for d in drawings:
+    total_drawings = len(drawings)
+    step_every = max(250, total_drawings // 24) if total_drawings > 0 else 250
+    if progress_cb:
+        progress_cb(0.08, f"Converting vectors (0/{total_drawings:,})")
+
+    for idx_d, d in enumerate(drawings):
+        if idx_d % step_every == 0:
+            if cancel_check and cancel_check():
+                raise TaskCancelledError()
+            if progress_cb and total_drawings > 0:
+                frac = 0.08 + 0.64 * (idx_d / float(total_drawings))
+                progress_cb(frac, f"Converting vectors ({idx_d:,}/{total_drawings:,})")
         fill_raw = d.get("fill")
         stroke_raw = d.get("color")
         raw_layer = d.get("layer")
@@ -367,8 +386,15 @@ def _add_page_to_dxf(
         flush_beziers()
 
     # Join connected segments per style bucket into clean LWPOLYLINE / LINE entities
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
     join_tol = max(0.05 * pt_to_cad, 1e-4)
-    for (layer, aci, tc, ltype, lw), segs in seg_buckets.items():
+    n_buckets = max(len(seg_buckets), 1)
+    if progress_cb:
+        progress_cb(0.74, "Joining LWPOLYLINE segments")
+    for b_idx, ((layer, aci, tc, ltype, lw), segs) in enumerate(seg_buckets.items()):
+        if cancel_check and cancel_check():
+            raise TaskCancelledError()
         attribs = {
             "layer": layer,
             "color": aci,
@@ -385,8 +411,14 @@ def _add_page_to_dxf(
             else:
                 msp.add_lwpolyline(pts, close=is_closed, dxfattribs=dict(attribs))
             entities_added += 1
+        if progress_cb and (b_idx % max(1, n_buckets // 6) == 0):
+            progress_cb(0.74 + 0.14 * ((b_idx + 1) / float(n_buckets)), "Joining LWPOLYLINE segments")
 
     # 3. Export editable TrueType PDF text as UTF-8 MTEXT
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
+    if progress_cb:
+        progress_cb(0.90, "Exporting UTF-8 MTEXT")
     text_dict = pdf_page.get_text("dict")
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
@@ -436,6 +468,8 @@ def _add_page_to_dxf(
                 except Exception:
                     pass
 
+    if progress_cb:
+        progress_cb(1.0, f"Converted {entities_added:,} CAD entities")
     return entities_added, hatches_skipped
 
 
@@ -464,11 +498,16 @@ def export_pages_to_dxf(
     page_configs: Sequence[PageConfig],
     options: ExportOptions,
     output_dir: str,
+    progress_cb: Optional[SubProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
 ) -> Tuple[List[str], int, List[int]]:
     """Export selected non-scan pages of `source_pdf` to 1:1 DXF file(s).
 
     Returns (created_dxf_paths, total_hatches_skipped, scan_pages_skipped_1based).
     """
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
+
     src_path = Path(source_pdf)
     out_dir_path = Path(output_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
@@ -482,7 +521,12 @@ def export_pages_to_dxf(
             vector_pages.append(pc)
 
     if not vector_pages:
+        if progress_cb:
+            progress_cb(1.0, "No vector pages for DXF")
         return [], 0, scan_skipped
+
+    weights = [float(max(pc.vector_count, 200)) for pc in vector_pages]
+    total_w = sum(weights) or 1.0
 
     created_paths: List[str] = []
     total_hatches_skipped = 0
@@ -494,35 +538,84 @@ def export_pages_to_dxf(
             dxf_doc = _create_metric_dxf_doc(primary_unit)
             ltype_cache: Dict[Tuple[float, ...], str] = {}
             offset_x = 0.0
+            done_w = 0.0
 
-            for pc in vector_pages:
+            for pc, w in zip(vector_pages, weights):
+                if cancel_check and cancel_check():
+                    raise TaskCancelledError()
+                p_base = 0.90 * (done_w / total_w)
+                p_span = 0.90 * (w / total_w)
+
+                def _sub_cb(f: float, detail: str, b: float = p_base, s: float = p_span, pnum: int = pc.page_index + 1) -> None:
+                    if progress_cb:
+                        progress_cb(b + s * f, f"P{pnum}: {detail}")
+
                 pdf_page = pdf_doc[pc.page_index]
                 _, skipped = _add_page_to_dxf(
-                    dxf_doc, pdf_page, pc, options, offset_x, ltype_cache
+                    dxf_doc,
+                    pdf_page,
+                    pc,
+                    options,
+                    offset_x,
+                    ltype_cache,
+                    progress_cb=_sub_cb if progress_cb else None,
+                    cancel_check=cancel_check,
                 )
                 total_hatches_skipped += skipped
                 sheet_w_cad = float(pdf_page.rect.width) * pc.scale.pdf_pt_to_cad_units()
                 gap = max(sheet_w_cad * options.dxf_combined_gap_ratio, 100.0)
                 offset_x += sheet_w_cad + gap
+                done_w += w
 
+            if cancel_check and cancel_check():
+                raise TaskCancelledError()
+            if progress_cb:
+                progress_cb(0.92, "Saving combined 1:1 DXF")
             out_file = out_dir_path / f"{src_path.stem}_combined_1to1.dxf"
             dxf_doc.saveas(str(out_file))
             created_paths.append(str(out_file))
+            if progress_cb:
+                progress_cb(1.0, f"Saved {out_file.name}")
         else:
             single_page_doc = len(pdf_doc) == 1
-            for pc in vector_pages:
+            done_w = 0.0
+            for pc, w in zip(vector_pages, weights):
+                if cancel_check and cancel_check():
+                    raise TaskCancelledError()
+                p_base = done_w / total_w
+                p_span = w / total_w
+                conv_span = p_span * 0.90
+
+                def _sub_cb(f: float, detail: str, b: float = p_base, s: float = conv_span, pnum: int = pc.page_index + 1) -> None:
+                    if progress_cb:
+                        progress_cb(b + s * f, f"P{pnum}: {detail}")
+
                 dxf_doc = _create_metric_dxf_doc(pc.scale.unit)
                 ltype_cache = {}
                 pdf_page = pdf_doc[pc.page_index]
                 _, skipped = _add_page_to_dxf(
-                    dxf_doc, pdf_page, pc, options, 0.0, ltype_cache
+                    dxf_doc,
+                    pdf_page,
+                    pc,
+                    options,
+                    0.0,
+                    ltype_cache,
+                    progress_cb=_sub_cb if progress_cb else None,
+                    cancel_check=cancel_check,
                 )
                 total_hatches_skipped += skipped
 
+                if cancel_check and cancel_check():
+                    raise TaskCancelledError()
                 suffix = "" if single_page_doc else f"_p{pc.page_index + 1:02d}"
                 out_file = out_dir_path / f"{src_path.stem}{suffix}_1to1.dxf"
+                if progress_cb:
+                    progress_cb(p_base + conv_span, f"Saving {out_file.name}")
                 dxf_doc.saveas(str(out_file))
                 created_paths.append(str(out_file))
+                done_w += w
+                if progress_cb:
+                    progress_cb(done_w / total_w, f"Saved {out_file.name}")
     finally:
         pdf_doc.close()
 

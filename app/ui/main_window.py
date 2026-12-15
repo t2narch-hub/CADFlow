@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional
+import threading
+from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
@@ -36,16 +37,19 @@ from PySide6.QtWidgets import (
 from app import __author__, __version__
 from app.core.batch_runner import run_export_batch
 from app.core.pdf_analyzer import analyze_pdf
+from app.core.progress import EtaEstimator, TaskCancelledError, format_duration
 from app.i18n import tr
 from app.models import ExportOptions, ExportPageReport, PageConfig
 from app.ui.panels import FilesPagesPanel, InspectorPanel, PickScaleDialog
 from app.ui.pdf_canvas import CameraState, PdfPreviewCanvas
+from app.ui.progress_widgets import FloatingProgressPill, StatusBarProgressWidget
 from app.ui.theme import asset_path, build_palette, build_stylesheet
 
 
 class _ExportWorker(QThread):
-    progress = Signal(int, int, str)
+    detailed_progress = Signal(float, str)
     finished_reports = Signal(list)
+    cancelled = Signal()
 
     def __init__(
         self, pages: List[PageConfig], options: ExportOptions, parent: Optional[QWidget] = None
@@ -53,14 +57,69 @@ class _ExportWorker(QThread):
         super().__init__(parent)
         self._pages = pages
         self._options = options
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self) -> None:
-        reports = run_export_batch(
-            self._pages,
-            self._options,
-            progress_cb=lambda cur, tot, name: self.progress.emit(cur, tot, name),
-        )
-        self.finished_reports.emit(reports)
+        try:
+            reports = run_export_batch(
+                self._pages,
+                self._options,
+                detailed_progress_cb=lambda frac, detail: self.detailed_progress.emit(frac, detail),
+                cancel_check=self._cancel_event.is_set,
+            )
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+            else:
+                self.finished_reports.emit(reports)
+        except TaskCancelledError:
+            self.cancelled.emit()
+
+
+class _LoadPdfWorker(QThread):
+    progress = Signal(float, str)
+    loaded = Signal(list, list)  # (List[PageConfig], List[Tuple[str, str]])
+    cancelled = Signal()
+
+    def __init__(self, pdf_paths: List[str], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._pdf_paths = list(pdf_paths)
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        all_pages: List[PageConfig] = []
+        errors: List[Tuple[str, str]] = []
+        n = max(len(self._pdf_paths), 1)
+        try:
+            for idx, path in enumerate(self._pdf_paths):
+                if self._cancel_event.is_set():
+                    self.cancelled.emit()
+                    return
+                base = idx / float(n)
+                span = 1.0 / float(n)
+                try:
+                    analyzed = analyze_pdf(
+                        path,
+                        progress_cb=lambda f, detail, b=base, s=span: self.progress.emit(
+                            b + s * f, detail
+                        ),
+                        cancel_check=self._cancel_event.is_set,
+                    )
+                    all_pages.extend(analyzed)
+                except TaskCancelledError:
+                    self.cancelled.emit()
+                    return
+                except Exception as exc:
+                    errors.append((path, str(exc)))
+            self.progress.emit(1.0, "Ready")
+            self.loaded.emit(all_pages, errors)
+        except TaskCancelledError:
+            self.cancelled.emit()
 
 
 class MainWindow(QMainWindow):
@@ -85,6 +144,24 @@ class MainWindow(QMainWindow):
         self._tab_cameras: Dict[str, CameraState] = {}
         self._syncing_tabs: bool = False
         self._export_worker: Optional[_ExportWorker] = None
+        self._load_worker: Optional[_LoadPdfWorker] = None
+
+        # Unified Option 2 Progress & Real-Time ETA controller state
+        self._eta = EtaEstimator()
+        self._active_task_source: Optional[str] = None  # "export" | "load" | "preview"
+        self._active_task_title: str = ""
+        self._active_task_short: str = ""
+        self._active_task_detail: str = ""
+        self._active_task_frac: float = 0.0
+        self._active_task_cancellable: bool = False
+
+        self._eta_timer = QTimer(self)
+        self._eta_timer.setInterval(250)
+        self._eta_timer.timeout.connect(self._refresh_running_progress_ui)
+
+        self._hide_progress_timer = QTimer(self)
+        self._hide_progress_timer.setSingleShot(True)
+        self._hide_progress_timer.timeout.connect(self._hide_task_progress)
 
         self._build_ui()
         self._apply_theme()
@@ -95,7 +172,7 @@ class MainWindow(QMainWindow):
         self._esc_shortcut.activated.connect(self._on_escape_pressed)
 
         if initial_pdfs:
-            self.load_pdf_paths(initial_pdfs)
+            self.load_pdf_paths(initial_pdfs, async_mode=False)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -235,12 +312,21 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.lbl_hatch_badge)
         center_layout.addWidget(self.banner_frame)
 
-        # Interactive Vector PDF Canvas
+        # Interactive Vector PDF Canvas + Option 2 Floating Emerald Progress Pill
         self.canvas = PdfPreviewCanvas()
         self.canvas.cursor_moved.connect(self._on_cursor_moved)
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
         self.canvas.two_points_picked.connect(self._on_two_points_picked)
         self.canvas.pick_step_changed.connect(self._on_pick_step_changed)
+        self.canvas.preview_task_started.connect(self._on_preview_task_started)
+        self.canvas.preview_task_progress.connect(self._on_preview_task_progress)
+        self.canvas.preview_task_finished.connect(self._on_preview_task_finished)
+        self.canvas.preview_task_cancelled.connect(self._on_preview_task_cancelled)
+        self.canvas.view_mode_reverted.connect(self._on_view_mode_reverted)
+
+        self.progress_pill = FloatingProgressPill(self.canvas)
+        self.progress_pill.cancel_requested.connect(self._cancel_active_task)
+        self.canvas.resized.connect(self.progress_pill.reposition)
         center_layout.addWidget(self.canvas, 1)
 
         # Bottom Canvas HUD Strip (Sheet Info / Preview DPI / Unified Zoom Stepper / Fit)
@@ -312,16 +398,21 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(body, 1)
 
-        # ---- BOTTOM STATUS BAR (WITH AUTHOR CREDIT) ----
+        # ---- BOTTOM STATUS BAR (AUTHOR CREDIT + SYNCED EMERALD PROGRESS BAR) ----
         status = QFrame()
         status.setObjectName("statusBarFrame")
-        status.setFixedHeight(28)
+        status.setFixedHeight(30)
         stl = QHBoxLayout(status)
         stl.setContentsMargins(12, 2, 12, 2)
+        stl.setSpacing(8)
         self.lbl_status = QLabel()
         self.lbl_status.setObjectName("mutedLabel")
         self.lbl_author = QLabel(f"  |  Author: {__author__}")
         self.lbl_author.setStyleSheet("font-weight: 600; font-size: 11px;")
+
+        # Synced compact emerald progress bar in the center-right status bar slot
+        self.status_progress = StatusBarProgressWidget()
+
         self.lbl_coords = QLabel("X: 0.0 mm   Y: 0.0 mm")
         self.lbl_coords.setStyleSheet("font-family: Consolas, monospace;")
         self.lbl_scale_status = QLabel("1:100 (mm)")
@@ -329,6 +420,8 @@ class MainWindow(QMainWindow):
         stl.addWidget(self.lbl_status)
         stl.addWidget(self.lbl_author)
         stl.addStretch()
+        stl.addWidget(self.status_progress)
+        stl.addSpacing(8)
         stl.addWidget(self.lbl_coords)
         stl.addSpacing(14)
         stl.addWidget(self.lbl_scale_status)
@@ -406,6 +499,14 @@ class MainWindow(QMainWindow):
             self.canvas.set_preview_dpi(int(dpi))
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._eta_timer.stop()
+        self._hide_progress_timer.stop()
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self._export_worker.request_cancel()
+            self._export_worker.wait(3000)
+        if self._load_worker is not None and self._load_worker.isRunning():
+            self._load_worker.request_cancel()
+            self._load_worker.wait(3000)
         self.canvas.close_caches()
         super().closeEvent(event)
 
@@ -443,39 +544,99 @@ class MainWindow(QMainWindow):
             elif p.is_dir():
                 paths.extend(str(f) for f in sorted(p.glob("*.pdf")))
         if paths:
-            self.load_pdf_paths(paths)
+            self.load_pdf_paths(paths, async_mode=True)
 
     def _on_open_pdfs(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self, tr(self._lang, "open_pdf"), "", "PDF Drawings (*.pdf)"
         )
         if files:
-            self.load_pdf_paths(files)
+            self.load_pdf_paths(files, async_mode=True)
 
     def _on_add_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, tr(self._lang, "add_folder"))
         if folder:
             pdfs = [str(p) for p in sorted(Path(folder).glob("*.pdf"))]
             if pdfs:
-                self.load_pdf_paths(pdfs)
+                self.load_pdf_paths(pdfs, async_mode=True)
 
-    def load_pdf_paths(self, pdf_paths: List[str]) -> None:
+    def load_pdf_paths(self, pdf_paths: List[str], async_mode: bool = False) -> None:
+        if not pdf_paths:
+            return
+        if not async_mode:
+            all_pages: List[PageConfig] = []
+            errors: List[Tuple[str, str]] = []
+            for path in pdf_paths:
+                try:
+                    all_pages.extend(analyze_pdf(path))
+                except Exception as exc:
+                    errors.append((path, str(exc)))
+            self._commit_loaded_pages(all_pages, errors)
+            return
+
+        if self._load_worker is not None and self._load_worker.isRunning():
+            return
+
+        first_name = Path(pdf_paths[0]).name
+        detail = first_name if len(pdf_paths) == 1 else f"{len(pdf_paths)} PDF files"
+        self._begin_task_progress(
+            source="load",
+            title=tr(self._lang, "task_load_title"),
+            short_title="PDF",
+            detail=detail,
+            cancellable=True,
+        )
+        self._load_worker = _LoadPdfWorker(pdf_paths, parent=self)
+        self._load_worker.progress.connect(self._on_load_progress)
+        self._load_worker.loaded.connect(self._on_load_finished)
+        self._load_worker.cancelled.connect(self._on_load_cancelled)
+        self._load_worker.start()
+
+    def _on_load_progress(self, frac: float, detail: str) -> None:
+        self._update_task_progress("load", frac, detail)
+
+    def _on_load_finished(
+        self, pages: List[PageConfig], errors: List[Tuple[str, str]]
+    ) -> None:
+        self._load_worker = None
+        self._commit_loaded_pages(pages, errors)
+        elapsed_str = format_duration(self._eta.elapsed_sec)
+        self._finish_task_progress(
+            source="load",
+            title=tr(self._lang, "task_load_title"),
+            detail=f"{len(pages)} page(s) ready",
+            short_summary=f"Loaded {len(pages)}p",
+            auto_hide_ms=1300,
+            right_text=tr(self._lang, "task_done", elapsed=elapsed_str),
+        )
+
+    def _on_load_cancelled(self) -> None:
+        self._load_worker = None
+        self._finish_task_progress(
+            source="load",
+            title=tr(self._lang, "task_cancelled"),
+            detail="",
+            short_summary=tr(self._lang, "task_cancelled"),
+            auto_hide_ms=1100,
+            is_cancelled=True,
+        )
+
+    def _commit_loaded_pages(
+        self, analyzed: List[PageConfig], errors: List[Tuple[str, str]]
+    ) -> None:
+        for path, err in errors:
+            QMessageBox.warning(self, "PDF Load Error", f"{path}\n{err}")
+
         first_new_id: Optional[str] = None
-        for path in pdf_paths:
-            try:
-                analyzed = analyze_pdf(path)
-            except Exception as exc:
-                QMessageBox.warning(self, "PDF Load Error", f"{path}\n{exc}")
-                continue
-            for pc in analyzed:
-                if pc.page_id not in self._pages_by_id:
-                    self._pages.append(pc)
-                    self._pages_by_id[pc.page_id] = pc
-                    if first_new_id is None:
-                        first_new_id = pc.page_id
-                    # Auto-open up to 4 initial tabs for quick multi-tab navigation
-                    if len(self._open_tabs) < 4:
-                        self._open_tabs.append(pc.page_id)
+        for pc in analyzed:
+            if pc.page_id not in self._pages_by_id:
+                self._pages.append(pc)
+                self._pages_by_id[pc.page_id] = pc
+                if first_new_id is None:
+                    first_new_id = pc.page_id
+                # Auto-open up to 4 initial tabs for quick multi-tab navigation
+                if len(self._open_tabs) < 4:
+                    self._open_tabs.append(pc.page_id)
 
         self._rebuild_tab_bar()
         if first_new_id is not None:
@@ -754,6 +915,188 @@ class MainWindow(QMainWindow):
             )
             self.lbl_hatch_badge.setText(tr(self._lang, "hatch_marked", count=marked))
 
+    # ---- Unified Option 2 Emerald Progress & Real-Time ETA Controller ----
+    def _format_eta_readout(self, include_elapsed: bool = True) -> str:
+        rem = self._eta.estimate_remaining(self._active_task_frac)
+        elapsed_str = format_duration(self._eta.elapsed_sec)
+        if rem is None:
+            est = tr(self._lang, "task_estimating")
+            return f"{est} · {elapsed_str}" if include_elapsed else est
+        eta_str = tr(self._lang, "task_eta_left", eta=format_duration(rem))
+        return f"{eta_str} · {elapsed_str}" if include_elapsed else eta_str
+
+    def _begin_task_progress(
+        self,
+        source: str,
+        title: str,
+        short_title: str,
+        detail: str = "",
+        cancellable: bool = True,
+    ) -> None:
+        # Never let quick preview updates override an active Export or PDF Load
+        if source == "preview" and self._active_task_source in ("export", "load"):
+            return
+        self._hide_progress_timer.stop()
+        self._eta.reset()
+        self._active_task_source = source
+        self._active_task_title = title
+        self._active_task_short = short_title
+        self._active_task_detail = detail
+        self._active_task_frac = 0.02
+        self._active_task_cancellable = cancellable
+        self._refresh_running_progress_ui()
+        if not self._eta_timer.isActive():
+            self._eta_timer.start()
+
+    def _update_task_progress(
+        self, source: str, fraction: float, detail: str = "", title: Optional[str] = None
+    ) -> None:
+        if self._active_task_source != source:
+            return
+        self._active_task_frac = max(self._active_task_frac, min(1.0, float(fraction)))
+        self._eta.update(self._active_task_frac)
+        if detail:
+            self._active_task_detail = detail
+        if title:
+            self._active_task_title = title
+        self._refresh_running_progress_ui()
+
+    def _refresh_running_progress_ui(self) -> None:
+        if self._active_task_source is None:
+            self._eta_timer.stop()
+            return
+        pill_eta = self._format_eta_readout(include_elapsed=True)
+        bar_eta = self._format_eta_readout(include_elapsed=False)
+        self.progress_pill.set_running(
+            title=self._active_task_title,
+            fraction=self._active_task_frac,
+            detail=self._active_task_detail,
+            eta_text=pill_eta,
+            cancellable=self._active_task_cancellable,
+            cancel_label=tr(self._lang, "task_cancel"),
+        )
+        self.status_progress.set_running(
+            short_title=self._active_task_short,
+            fraction=self._active_task_frac,
+            eta_text=bar_eta,
+        )
+
+    def _finish_task_progress(
+        self,
+        source: str,
+        title: str,
+        detail: str,
+        short_summary: str,
+        auto_hide_ms: int = 1400,
+        is_cancelled: bool = False,
+        right_text: str = "",
+    ) -> None:
+        if source == "preview" and self._active_task_source in ("export", "load"):
+            return
+        self._eta_timer.stop()
+        self._active_task_source = None
+        self.progress_pill.set_finished(
+            title=title,
+            detail=detail,
+            right_text=right_text or ("100%" if not is_cancelled else ""),
+            is_cancelled=is_cancelled,
+        )
+        self.status_progress.set_finished(short_summary, is_cancelled=is_cancelled)
+        self._hide_progress_timer.start(auto_hide_ms)
+
+    def _hide_task_progress(self) -> None:
+        if self._active_task_source is not None:
+            return
+        self.progress_pill.hide_pill()
+        self.status_progress.hide_bar()
+
+    def _cancel_active_task(self) -> None:
+        src = self._active_task_source
+        if src == "export" and self._export_worker is not None and self._export_worker.isRunning():
+            self._export_worker.request_cancel()
+        elif src == "load" and self._load_worker is not None and self._load_worker.isRunning():
+            self._load_worker.request_cancel()
+        elif src == "preview":
+            self.canvas.cancel_preview_task()
+
+    # ---- Preview View-Mode Switching Progress (Original / Highlight / Cleaned / DPI) ----
+    def _preview_kind_titles(self, kind: str) -> Tuple[str, str]:
+        dpi = self.canvas.get_preview_dpi()
+        if kind == "cleaned":
+            return (tr(self._lang, "task_view_cleaned"), tr(self._lang, "view_cleaned"))
+        if kind == "highlight":
+            return (tr(self._lang, "task_view_highlight"), tr(self._lang, "view_highlight"))
+        if kind == "dpi":
+            return (tr(self._lang, "task_dpi_render", dpi=dpi), f"{dpi} DPI")
+        return (tr(self._lang, "task_view_original"), tr(self._lang, "view_original"))
+
+    def _on_preview_task_started(self, kind: str, detail: str, cancellable: bool) -> None:
+        title, short = self._preview_kind_titles(kind)
+        self._begin_task_progress(
+            source="preview",
+            title=title,
+            short_title=short,
+            detail=detail,
+            cancellable=cancellable,
+        )
+
+    def _on_preview_task_progress(self, frac: float, detail: str) -> None:
+        self._update_task_progress("preview", frac, detail)
+
+    def _on_preview_task_finished(
+        self, kind: str, was_cached: bool, highlight_count: int
+    ) -> None:
+        dpi = self.canvas.get_preview_dpi()
+        elapsed_str = format_duration(self._eta.elapsed_sec) if not was_cached else "Instant"
+        if kind == "cleaned":
+            title = tr(self._lang, "view_cleaned")
+            detail = tr(
+                self._lang,
+                "task_ready_cleaned_cached" if was_cached else "task_ready_cleaned",
+                dpi=dpi,
+            )
+            short = tr(self._lang, "view_cleaned")
+        elif kind == "highlight":
+            title = tr(self._lang, "view_highlight")
+            detail = tr(self._lang, "task_ready_highlight", count=highlight_count)
+            short = f"{tr(self._lang, 'view_highlight')} ({highlight_count})"
+        elif kind == "dpi":
+            title = f"{dpi} DPI"
+            detail = tr(self._lang, "task_ready_original", dpi=dpi)
+            short = f"{dpi} DPI"
+        else:
+            title = tr(self._lang, "view_original")
+            detail = tr(
+                self._lang,
+                "task_ready_original_cached" if was_cached else "task_ready_original",
+                dpi=dpi,
+            )
+            short = tr(self._lang, "view_original")
+
+        right_text = "Cached" if was_cached else tr(self._lang, "task_done", elapsed=elapsed_str)
+        self._finish_task_progress(
+            source="preview",
+            title=title,
+            detail=detail,
+            short_summary=short,
+            auto_hide_ms=950 if was_cached else 1350,
+            right_text=right_text,
+        )
+
+    def _on_preview_task_cancelled(self) -> None:
+        self._finish_task_progress(
+            source="preview",
+            title=tr(self._lang, "task_cancelled"),
+            detail="",
+            short_summary=tr(self._lang, "task_cancelled"),
+            auto_hide_ms=1000,
+            is_cancelled=True,
+        )
+
+    def _on_view_mode_reverted(self, mode: str) -> None:
+        self._sync_view_buttons(mode)
+        self._save_current_tab_camera()
+
     # ---- Background Batch Export ----
     def _start_export(self) -> None:
         selected = [p for p in self._pages if p.selected]
@@ -777,27 +1120,52 @@ class MainWindow(QMainWindow):
         self._last_export_dir = options.output_dir or str(Path(selected[0].pdf_path).parent)
 
         self.inspector.btn_export.setEnabled(False)
-        self.inspector.progress_bar.setVisible(True)
-        self.inspector.progress_bar.setRange(0, max(len(selected), 1))
-        self.inspector.progress_bar.setValue(0)
-        self.inspector.lbl_progress.setVisible(True)
+        self.inspector.progress_bar.setVisible(False)
+        self.inspector.lbl_progress.setVisible(False)
+
+        self._begin_task_progress(
+            source="export",
+            title=tr(self._lang, "task_export_title"),
+            short_title="Export",
+            detail=f"{len(selected)} page(s)",
+            cancellable=True,
+        )
 
         self._export_worker = _ExportWorker(selected, options, parent=self)
-        self._export_worker.progress.connect(self._on_export_progress)
+        self._export_worker.detailed_progress.connect(self._on_export_progress)
         self._export_worker.finished_reports.connect(self._on_export_finished)
+        self._export_worker.cancelled.connect(self._on_export_cancelled)
         self._export_worker.start()
 
-    def _on_export_progress(self, current: int, total: int, filename: str) -> None:
-        self.inspector.progress_bar.setMaximum(max(total, 1))
-        self.inspector.progress_bar.setValue(current)
-        self.inspector.lbl_progress.setText(
-            f"{tr(self._lang, 'export_running', current=current, total=total)} {filename}"
+    def _on_export_progress(self, fraction: float, detail: str) -> None:
+        self._update_task_progress("export", fraction, detail)
+
+    def _on_export_cancelled(self) -> None:
+        self._export_worker = None
+        self._update_export_count()
+        self._finish_task_progress(
+            source="export",
+            title=tr(self._lang, "task_cancelled"),
+            detail="",
+            short_summary=tr(self._lang, "task_cancelled"),
+            auto_hide_ms=1400,
+            is_cancelled=True,
         )
 
     def _on_export_finished(self, reports: List[ExportPageReport]) -> None:
-        self.inspector.progress_bar.setVisible(False)
-        self.inspector.lbl_progress.setVisible(False)
+        self._export_worker = None
         self._update_export_count()
+
+        elapsed_str = format_duration(self._eta.elapsed_sec)
+        total_hatches = sum(r.hatches_removed for r in reports)
+        self._finish_task_progress(
+            source="export",
+            title=tr(self._lang, "export_done_title"),
+            detail=f"{len(reports)} file(s) · {total_hatches:,} solid hatches removed",
+            short_summary=tr(self._lang, "export_done_title"),
+            auto_hide_ms=2200,
+            right_text=tr(self._lang, "task_done", elapsed=elapsed_str),
+        )
 
         lines: List[str] = []
         open_dir: Optional[str] = getattr(self, "_last_export_dir", None)

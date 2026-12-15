@@ -443,6 +443,85 @@ def build_stylesheet(dark: bool = False) -> str:
         background-color: {p['primary']};
         border-radius: 5px;
     }}
+    /* Option 2: Emerald-Green Floating Progress Pill + Synced Status Bar Progress */
+    QFrame#floatingProgressPill {{
+        background-color: {p['card']};
+        border: 1.5px solid {'#22c55e' if dark else '#16a34a'};
+        border-radius: 14px;
+    }}
+    QFrame#statusProgressBox {{
+        background-color: {'#2f3c36' if dark else '#ecfdf5'};
+        border: 1px solid {'#2d6a4f' if dark else '#86efac'};
+        border-radius: 7px;
+    }}
+    QProgressBar#emeraldProgressBar {{
+        background-color: {'#262b30' if dark else '#e2e8f0'};
+        border: none;
+        border-radius: 4px;
+        min-height: 8px;
+        max-height: 8px;
+    }}
+    QProgressBar#emeraldProgressBar::chunk {{
+        background: qlineargradient(
+            x1:0, y1:0, x2:1, y2:0,
+            stop:0 #16a34a,
+            stop:0.55 #22c55e,
+            stop:1 #4ade80
+        );
+        border-radius: 4px;
+    }}
+    QProgressBar#emeraldProgressBarSmall {{
+        background-color: {'#262b30' if dark else '#d1fae5'};
+        border: none;
+        border-radius: 4px;
+        min-height: 7px;
+        max-height: 7px;
+    }}
+    QProgressBar#emeraldProgressBarSmall::chunk {{
+        background: qlineargradient(
+            x1:0, y1:0, x2:1, y2:0,
+            stop:0 #16a34a,
+            stop:1 #22c55e
+        );
+        border-radius: 4px;
+    }}
+    QLabel#emeraldPctLabel {{
+        color: {'#4ade80' if dark else '#15803d'};
+        font-family: Consolas, monospace;
+        font-weight: 700;
+        font-size: 12px;
+    }}
+    QLabel#emeraldEtaLabel {{
+        color: {'#86efac' if dark else '#15803d'};
+        font-family: Consolas, monospace;
+        font-weight: 600;
+        font-size: 11px;
+    }}
+    QLabel#statusProgressText {{
+        color: {'#dcfce7' if dark else '#166534'};
+        font-weight: 600;
+        font-size: 11px;
+    }}
+    QLabel#statusProgressEta {{
+        color: {'#4ade80' if dark else '#15803d'};
+        font-family: Consolas, monospace;
+        font-weight: 700;
+        font-size: 11px;
+    }}
+    QPushButton#pillCancelBtn {{
+        background-color: transparent;
+        color: {p['muted']};
+        border: 1px solid {p['border']};
+        border-radius: 6px;
+        padding: 2px 8px;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    QPushButton#pillCancelBtn:hover {{
+        background-color: {'#4c262d' if dark else '#ffe4e6'};
+        color: {'#fb7185' if dark else '#be123c'};
+        border-color: {'#fb7185' if dark else '#fda4af'};
+    }}
     QScrollBar:vertical {{
         background: transparent;
         width: 7px;

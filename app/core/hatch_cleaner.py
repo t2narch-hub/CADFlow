@@ -19,6 +19,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pikepdf
 
+from app.core.progress import CancelCheck, SubProgressCallback, TaskCancelledError
+
 from app.core.geometry_utils import (
     IDENTITY_MATRIX,
     Matrix6,
@@ -126,8 +128,12 @@ def _clean_content_stream_instructions(
     initial_ctm: Matrix6,
     stats: CleanStats,
     cleaned_xobjects: Dict[int, pikepdf.Object],
+    progress_cb: Optional[SubProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
 ) -> None:
     """Parse and rewrite PDF drawing operators on a page or Form XObject stream."""
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
     instructions = pikepdf.parse_content_stream(stream_owner)
     new_instructions: List[Tuple[list, pikepdf.Operator]] = []
 
@@ -154,7 +160,16 @@ def _clean_content_stream_instructions(
             transformed.append([apply_matrix(gs.ctm, x, y) for x, y in sp])
         return transformed
 
-    for operands, operator in instructions:
+    total_ops = len(instructions)
+    step_every = max(1500, total_ops // 24) if total_ops > 0 else 1500
+
+    for idx_op, (operands, operator) in enumerate(instructions):
+        if idx_op % step_every == 0:
+            if cancel_check and cancel_check():
+                raise TaskCancelledError()
+            if progress_cb is not None and total_ops > 0:
+                frac = min(0.92, idx_op / float(total_ops))
+                progress_cb(frac, f"Cleaning stream ({stats.hatches_removed} hatches)")
         op = str(operator)
 
         # ---- Graphics state operators ----
@@ -381,11 +396,16 @@ def _clean_content_stream_instructions(
                             initial_ctm=sub_ctm,
                             stats=stats,
                             cleaned_xobjects=cleaned_xobjects,
+                            progress_cb=None,
+                            cancel_check=cancel_check,
                         )
             new_instructions.append((operands, operator))
             continue
 
         new_instructions.append((operands, operator))
+
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
 
     # Prune stripped Image XObjects from /Resources so PDF file size shrinks cleanly
     if settings.remove_raster_images and resources is not None and "/XObject" in resources:
@@ -398,6 +418,8 @@ def _clean_content_stream_instructions(
                 pass
 
     # Write modified content stream back cleanly
+    if progress_cb is not None:
+        progress_cb(0.95, f"Writing stream ({stats.hatches_removed} hatches)")
     rewritten_bytes = pikepdf.unparse_content_stream(new_instructions)
     if isinstance(stream_owner, pikepdf.Page):
         stream_owner.Contents = pdf.make_stream(rewritten_bytes)
@@ -411,6 +433,8 @@ def clean_pdf_pages(
     output_pdf: str,
     page_settings_map: Dict[int, HatchSettings],
     selected_page_indices: Optional[Sequence[int]] = None,
+    progress_cb: Optional[SubProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
 ) -> CleanStats:
     """Create a lossless cleaned PDF keeping exact original sheet sizes & layers.
 
@@ -419,8 +443,14 @@ def clean_pdf_pages(
         output_pdf: Output clean PDF path.
         page_settings_map: Mapping from 0-based page_index -> HatchSettings.
         selected_page_indices: Optional subset of 0-based page indices to include.
+        progress_cb: Optional callback receiving (fraction 0..1, detail_text).
+        cancel_check: Optional callable returning True when cancellation is requested.
     """
     total_stats = CleanStats()
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
+    if progress_cb:
+        progress_cb(0.02, "Opening PDF stream")
 
     with pikepdf.open(source_pdf) as pdf:
         if selected_page_indices is not None:
@@ -430,70 +460,117 @@ def clean_pdf_pages(
 
         # Create output PDF copying only selected pages so /MediaBox, /CropBox, /Rotate stay exact
         out_pdf = pikepdf.Pdf.new()
-        for src_idx in keep_indices:
-            out_pdf.pages.append(pdf.pages[src_idx])
+        try:
+            for src_idx in keep_indices:
+                out_pdf.pages.append(pdf.pages[src_idx])
 
-        # Copy OCG /OCProperties if present so PDF layers remain intact
-        if "/OCProperties" in pdf.Root:
-            try:
-                out_pdf.Root["/OCProperties"] = out_pdf.copy_foreign(pdf.Root["/OCProperties"])
-            except Exception:
-                pass
+            # Copy OCG /OCProperties if present so PDF layers remain intact
+            if "/OCProperties" in pdf.Root:
+                try:
+                    out_pdf.Root["/OCProperties"] = out_pdf.copy_foreign(pdf.Root["/OCProperties"])
+                except Exception:
+                    pass
 
-        for out_idx, src_idx in enumerate(keep_indices):
-            settings = page_settings_map.get(src_idx, HatchSettings())
-            if not settings.enabled and not settings.remove_raster_images:
-                continue
+            n_pages = max(len(keep_indices), 1)
+            for out_idx, src_idx in enumerate(keep_indices):
+                if cancel_check and cancel_check():
+                    raise TaskCancelledError()
 
-            page = out_pdf.pages[out_idx]
-            mbox = page.MediaBox
-            w_pt = abs(float(mbox[2]) - float(mbox[0]))
-            h_pt = abs(float(mbox[3]) - float(mbox[1]))
-            page_area_mm2 = max((w_pt * PT_TO_MM) * (h_pt * PT_TO_MM), 1.0)
-            resources = page.get("/Resources")
+                p_base = 0.05 + 0.85 * (out_idx / float(n_pages))
+                p_span = 0.85 / float(n_pages)
 
-            _clean_content_stream_instructions(
-                pdf=out_pdf,
-                stream_owner=page,
-                resources=resources,
-                settings=settings,
-                page_area_mm2=page_area_mm2,
-                initial_ctm=IDENTITY_MATRIX,
-                stats=total_stats,
-                cleaned_xobjects={},
-            )
+                settings = page_settings_map.get(src_idx, HatchSettings())
+                if not settings.enabled and not settings.remove_raster_images:
+                    if progress_cb:
+                        progress_cb(p_base + p_span, f"Page {src_idx + 1} (unchanged)")
+                    continue
 
-        out_pdf.save(output_pdf)
-        out_pdf.close()
+                page = out_pdf.pages[out_idx]
+                mbox = page.MediaBox
+                w_pt = abs(float(mbox[2]) - float(mbox[0]))
+                h_pt = abs(float(mbox[3]) - float(mbox[1]))
+                page_area_mm2 = max((w_pt * PT_TO_MM) * (h_pt * PT_TO_MM), 1.0)
+                resources = page.get("/Resources")
+
+                def _page_cb(f: float, detail: str, b: float = p_base, s: float = p_span, pnum: int = src_idx + 1) -> None:
+                    if progress_cb:
+                        progress_cb(b + s * f, f"P{pnum}: {detail}")
+
+                _clean_content_stream_instructions(
+                    pdf=out_pdf,
+                    stream_owner=page,
+                    resources=resources,
+                    settings=settings,
+                    page_area_mm2=page_area_mm2,
+                    initial_ctm=IDENTITY_MATRIX,
+                    stats=total_stats,
+                    cleaned_xobjects={},
+                    progress_cb=_page_cb if progress_cb else None,
+                    cancel_check=cancel_check,
+                )
+
+            if cancel_check and cancel_check():
+                raise TaskCancelledError()
+            if progress_cb:
+                progress_cb(0.92, "Saving Clean PDF")
+            out_pdf.save(output_pdf)
+            if progress_cb:
+                progress_cb(1.0, "Clean PDF saved")
+        finally:
+            out_pdf.close()
 
     return total_stats
 
 
 def clean_single_page_to_bytes(
-    source_pdf: str, page_index: int, settings: HatchSettings
+    source_pdf: str,
+    page_index: int,
+    settings: HatchSettings,
+    progress_cb: Optional[SubProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
 ) -> bytes:
     """Clean one page in memory and return PDF bytes (used by live 'Cleaned' preview mode)."""
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
+    if progress_cb:
+        progress_cb(0.05, "Opening page stream")
+
     buf = io.BytesIO()
     with pikepdf.open(source_pdf) as pdf:
         out_pdf = pikepdf.Pdf.new()
-        out_pdf.pages.append(pdf.pages[page_index])
-        if settings.enabled or settings.remove_raster_images:
-            page = out_pdf.pages[0]
-            mbox = page.MediaBox
-            w_pt = abs(float(mbox[2]) - float(mbox[0]))
-            h_pt = abs(float(mbox[3]) - float(mbox[1]))
-            page_area_mm2 = max((w_pt * PT_TO_MM) * (h_pt * PT_TO_MM), 1.0)
-            resources = page.get("/Resources")
-            _clean_content_stream_instructions(
-                pdf=out_pdf,
-                stream_owner=page,
-                resources=resources,
-                settings=settings,
-                page_area_mm2=page_area_mm2,
-                initial_ctm=IDENTITY_MATRIX,
-                stats=CleanStats(),
-                cleaned_xobjects={},
-            )
-        out_pdf.save(buf)
-        out_pdf.close()
+        try:
+            out_pdf.pages.append(pdf.pages[page_index])
+            if settings.enabled or settings.remove_raster_images:
+                page = out_pdf.pages[0]
+                mbox = page.MediaBox
+                w_pt = abs(float(mbox[2]) - float(mbox[0]))
+                h_pt = abs(float(mbox[3]) - float(mbox[1]))
+                page_area_mm2 = max((w_pt * PT_TO_MM) * (h_pt * PT_TO_MM), 1.0)
+                resources = page.get("/Resources")
+
+                def _sub_cb(f: float, detail: str) -> None:
+                    if progress_cb:
+                        progress_cb(0.08 + 0.80 * f, detail)
+
+                _clean_content_stream_instructions(
+                    pdf=out_pdf,
+                    stream_owner=page,
+                    resources=resources,
+                    settings=settings,
+                    page_area_mm2=page_area_mm2,
+                    initial_ctm=IDENTITY_MATRIX,
+                    stats=CleanStats(),
+                    cleaned_xobjects={},
+                    progress_cb=_sub_cb if progress_cb else None,
+                    cancel_check=cancel_check,
+                )
+            if cancel_check and cancel_check():
+                raise TaskCancelledError()
+            if progress_cb:
+                progress_cb(0.92, "Building cleaned PDF buffer")
+            out_pdf.save(buf)
+        finally:
+            out_pdf.close()
+    if progress_cb:
+        progress_cb(1.0, "Cleaned stream ready")
     return buf.getvalue()

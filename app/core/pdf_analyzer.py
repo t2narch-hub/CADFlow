@@ -13,6 +13,7 @@ from app.core.geometry_utils import (
     compute_subpaths_metrics_mm,
     sample_cubic_bezier,
 )
+from app.core.progress import CancelCheck, SubProgressCallback, TaskCancelledError
 from app.models import (
     PT_TO_MM,
     HatchSettings,
@@ -100,14 +101,29 @@ def _normalize_fill_color(raw_fill) -> Tuple[float, float, float]:
     return (0.0, 0.0, 0.0)
 
 
-def analyze_pdf(pdf_path: str) -> List[PageConfig]:
+def analyze_pdf(
+    pdf_path: str,
+    progress_cb: Optional[SubProgressCallback] = None,
+    cancel_check: Optional[CancelCheck] = None,
+) -> List[PageConfig]:
     """Analyze all pages of a PDF file and return initialized PageConfig objects."""
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
     resolved = str(Path(pdf_path).resolve())
+    pdf_name = Path(resolved).name
     pages_out: List[PageConfig] = []
 
     doc = fitz.open(resolved)
     try:
+        total_pages = max(len(doc), 1)
         for idx in range(len(doc)):
+            if cancel_check and cancel_check():
+                raise TaskCancelledError()
+            p_base = idx / float(total_pages)
+            p_span = 1.0 / float(total_pages)
+            if progress_cb:
+                progress_cb(p_base + p_span * 0.05, f"{pdf_name} · P{idx + 1}/{total_pages}: Reading geometry")
+
             page = doc[idx]
             rect = page.rect
             width_pt = float(rect.width)
@@ -118,6 +134,8 @@ def analyze_pdf(pdf_path: str) -> List[PageConfig]:
             sheet_name = detect_paper_size_name(width_mm, height_mm)
 
             drawings = page.get_drawings()
+            if cancel_check and cancel_check():
+                raise TaskCancelledError()
             images = page.get_images(full=True)
             text_dict = page.get_text("dict")
             text_blocks = [
@@ -145,7 +163,23 @@ def analyze_pdf(pdf_path: str) -> List[PageConfig]:
             solid_fills: List[SolidFillItem] = []
             color_buckets: Dict[str, SolidColorGroup] = {}
 
-            for d in drawings:
+            step_every = max(400, vector_count // 18) if vector_count > 0 else 400
+            if progress_cb:
+                progress_cb(
+                    p_base + p_span * 0.30,
+                    f"{pdf_name} · P{idx + 1}/{total_pages}: Detecting solid hatches ({vector_count:,} vectors)",
+                )
+
+            for d_idx, d in enumerate(drawings):
+                if d_idx % step_every == 0:
+                    if cancel_check and cancel_check():
+                        raise TaskCancelledError()
+                    if progress_cb and vector_count > 0:
+                        frac = p_base + p_span * (0.30 + 0.65 * (d_idx / float(vector_count)))
+                        progress_cb(
+                            frac,
+                            f"{pdf_name} · P{idx + 1}/{total_pages}: Analyzing fills ({d_idx:,}/{vector_count:,})",
+                        )
                 fill_raw = d.get("fill")
                 if fill_raw is None:
                     continue

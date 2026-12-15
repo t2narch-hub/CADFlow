@@ -11,12 +11,13 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import pymupdf as fitz
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -28,6 +29,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QResizeEvent,
     QWheelEvent,
 )
 from PySide6.QtWidgets import QWidget
@@ -35,7 +37,120 @@ from PySide6.QtWidgets import QWidget
 from app.core.geometry_utils import Point2D, SpatialSnapIndex
 from app.core.hatch_cleaner import clean_single_page_to_bytes
 from app.core.pdf_analyzer import extract_page_snap_points
-from app.models import PT_TO_MM, PageConfig
+from app.core.progress import TaskCancelledError
+from app.models import PT_TO_MM, HatchSettings, PageConfig
+
+
+def _render_fitz_page_to_qimage(page: fitz.Page, preview_dpi: int) -> Tuple[QImage, float]:
+    """Thread-safe full-page PyMuPDF rasterization to detached QImage at target DPI."""
+    target_scale = preview_dpi / 72.0
+    max_dim = max(page.rect.width, page.rect.height, 1.0)
+    max_px = 3600.0 if preview_dpi <= 150 else (6200.0 if preview_dpi <= 300 else 8400.0)
+    scale = min(target_scale, max_px / max_dim)
+    scale = max(scale, 1.0)
+    mat = fitz.Matrix(scale, scale)
+    pix = page.get_pixmap(matrix=mat, alpha=False)
+    qimg = QImage(
+        pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
+    ).copy()
+    return qimg, scale
+
+
+class _PreviewRenderWorker(QThread):
+    """Background worker for Cleaned stream surgery + high-DPI QImage rasterization."""
+
+    progress = Signal(int, float, str)  # (req_id, fraction 0..1, detail)
+    completed = Signal(int, str, str, object, object, float)  # (req_id, mode, cache_key, pdf_bytes, qimage, scale)
+    cancelled = Signal(int)
+    failed = Signal(int, str)
+
+    def __init__(
+        self,
+        req_id: int,
+        mode: str,
+        cache_key: str,
+        pdf_path: str,
+        page_index: int,
+        hatch_settings: HatchSettings,
+        preview_dpi: int,
+        cancel_event: threading.Event,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._req_id = req_id
+        self._mode = mode
+        self._cache_key = cache_key
+        self._pdf_path = pdf_path
+        self._page_index = page_index
+        self._hatch = hatch_settings.clone()
+        self._dpi = preview_dpi
+        self._cancel = cancel_event
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def run(self) -> None:
+        try:
+            if self._is_cancelled():
+                self.cancelled.emit(self._req_id)
+                return
+
+            if self._mode == "cleaned":
+                def _clean_cb(f: float, detail: str) -> None:
+                    if not self._is_cancelled():
+                        self.progress.emit(self._req_id, 0.04 + 0.64 * f, detail)
+
+                pdf_bytes = clean_single_page_to_bytes(
+                    self._pdf_path,
+                    self._page_index,
+                    self._hatch,
+                    progress_cb=_clean_cb,
+                    cancel_check=self._is_cancelled,
+                )
+                if self._is_cancelled():
+                    self.cancelled.emit(self._req_id)
+                    return
+
+                self.progress.emit(self._req_id, 0.72, f"Rendering {self._dpi} DPI cleaned sheet…")
+                doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+                try:
+                    if self._is_cancelled():
+                        self.cancelled.emit(self._req_id)
+                        return
+                    qimg, used_scale = _render_fitz_page_to_qimage(doc[0], self._dpi)
+                finally:
+                    doc.close()
+
+                if self._is_cancelled():
+                    self.cancelled.emit(self._req_id)
+                    return
+                self.progress.emit(self._req_id, 0.98, "Applying cleaned preview…")
+                self.completed.emit(
+                    self._req_id, self._mode, self._cache_key, pdf_bytes, qimg, used_scale
+                )
+            else:
+                self.progress.emit(self._req_id, 0.12, f"Opening sheet for {self._dpi} DPI render…")
+                doc = fitz.open(self._pdf_path)
+                try:
+                    if self._is_cancelled():
+                        self.cancelled.emit(self._req_id)
+                        return
+                    self.progress.emit(self._req_id, 0.38, f"Rendering {self._dpi} DPI preview…")
+                    qimg, used_scale = _render_fitz_page_to_qimage(doc[self._page_index], self._dpi)
+                finally:
+                    doc.close()
+
+                if self._is_cancelled():
+                    self.cancelled.emit(self._req_id)
+                    return
+                self.progress.emit(self._req_id, 0.96, "Updating canvas…")
+                self.completed.emit(
+                    self._req_id, self._mode, self._cache_key, None, qimg, used_scale
+                )
+        except TaskCancelledError:
+            self.cancelled.emit(self._req_id)
+        except Exception as exc:
+            self.failed.emit(self._req_id, str(exc))
 
 
 @dataclass
@@ -53,6 +168,12 @@ class PdfPreviewCanvas(QWidget):
     zoom_changed = Signal(float)  # zoom percentage (1.0 = 100%)
     two_points_picked = Signal(float)  # measured distance in paper mm
     pick_step_changed = Signal(int)  # 0 = inactive, 1 = waiting pt1, 2 = waiting pt2
+    resized = Signal()
+    preview_task_started = Signal(str, str, bool)  # (kind, detail, cancellable)
+    preview_task_progress = Signal(float, str)  # (fraction, detail)
+    preview_task_finished = Signal(str, bool, int)  # (kind, was_cached, highlight_count)
+    preview_task_cancelled = Signal()
+    view_mode_reverted = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -63,6 +184,7 @@ class PdfPreviewCanvas(QWidget):
         self._dark_theme: bool = False
         self._page: Optional[PageConfig] = None
         self._view_mode: str = "highlight"
+        self._prev_view_mode: str = "highlight"
         self._preview_dpi: int = 300
 
         # Camera in PDF page points (1 pt = 1/72 inch)
@@ -87,6 +209,17 @@ class PdfPreviewCanvas(QWidget):
 
         # Pre-cached highlight rectangles for 60fps painting
         self._cached_highlight_rects: List[Tuple[float, float, float, float]] = []
+
+        # Async preview render worker state
+        self._preview_req_id: int = 0
+        self._preview_worker: Optional[_PreviewRenderWorker] = None
+        self._preview_cancel: Optional[threading.Event] = None
+        self._preview_kind: str = ""
+        self._retired_workers: List[QThread] = []
+        self._reclean_timer = QTimer(self)
+        self._reclean_timer.setSingleShot(True)
+        self._reclean_timer.setInterval(180)
+        self._reclean_timer.timeout.connect(self._run_debounced_reclean)
 
         # Dynamic high-zoom crisp vector viewport tile (debounced)
         self._hq_tile_pixmap: Optional[QPixmap] = None
@@ -114,8 +247,50 @@ class PdfPreviewCanvas(QWidget):
     def is_pick_active(self) -> bool:
         return self._pick_active
 
+    def is_preview_busy(self) -> bool:
+        return self._preview_worker is not None and self._preview_worker.isRunning()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.resized.emit()
+
+    def _cancel_inflight_preview(self, revert_mode: bool = False) -> None:
+        """Cancel any active background preview worker without destroying it prematurely."""
+        self._reclean_timer.stop()
+        was_running = self.is_preview_busy()
+        self._preview_req_id += 1
+        if self._preview_cancel is not None:
+            self._preview_cancel.set()
+            self._preview_cancel = None
+        if self._preview_worker is not None:
+            w = self._preview_worker
+            self._preview_worker = None
+            if w.isRunning():
+                self._retired_workers.append(w)
+                w.finished.connect(lambda wk=w: self._drop_retired_worker(wk))
+        if revert_mode and was_running:
+            if self._view_mode != self._prev_view_mode:
+                self._view_mode = self._prev_view_mode
+                self.view_mode_reverted.emit(self._view_mode)
+            self.preview_task_cancelled.emit()
+            self.update()
+
+    def cancel_preview_task(self) -> None:
+        """Public cancel entry point invoked by the FloatingProgressPill Cancel button."""
+        self._cancel_inflight_preview(revert_mode=True)
+
+    def _drop_retired_worker(self, worker: QThread) -> None:
+        if worker in self._retired_workers:
+            self._retired_workers.remove(worker)
+
     def close_caches(self) -> None:
-        """Close all cached PyMuPDF document handles cleanly."""
+        """Cancel background workers and close all cached PyMuPDF document handles cleanly."""
+        self._cancel_inflight_preview(revert_mode=False)
+        for w in list(self._retired_workers):
+            if w.isRunning():
+                w.wait(3000)
+        self._retired_workers.clear()
+
         self._displaylist_cache.clear()
         for doc in self._open_docs.values():
             try:
@@ -138,15 +313,13 @@ class PdfPreviewCanvas(QWidget):
         dpi = max(72, min(600, int(dpi)))
         if dpi == self._preview_dpi:
             return
+        self._cancel_inflight_preview(revert_mode=False)
         self._preview_dpi = dpi
         self._orig_pixmap_cache.clear()
         self._cleaned_pixmap_cache.clear()
         self._clear_hq_tile()
         if self._page is not None:
-            self._ensure_original_pixmap(self._page)
-            if self._view_mode == "cleaned":
-                self._ensure_cleaned_pixmap(self._page)
-            self._schedule_hq_tile()
+            self._start_preview_worker(self._view_mode, kind="dpi")
         self.update()
 
     def get_preview_dpi(self) -> int:
@@ -171,6 +344,7 @@ class PdfPreviewCanvas(QWidget):
     def set_page(
         self, page: Optional[PageConfig], camera: Optional[CameraState] = None
     ) -> None:
+        self._cancel_inflight_preview(revert_mode=False)
         self._page = page
         self._clear_hq_tile()
         self._loupe_hq_image = None
@@ -185,7 +359,12 @@ class PdfPreviewCanvas(QWidget):
             self._pan_x = camera.pan_x
             self._pan_y = camera.pan_y
             self._view_mode = camera.view_mode
+            self._prev_view_mode = camera.view_mode
             self.zoom_changed.emit(self._zoom)
+            if self._view_mode == "cleaned":
+                ckey = self._cleaned_cache_key(page)
+                if ckey not in self._cleaned_pixmap_cache:
+                    self._start_preview_worker("cleaned", kind="cleaned")
         else:
             self.fit_to_view()
         self._schedule_hq_tile()
@@ -199,14 +378,161 @@ class PdfPreviewCanvas(QWidget):
             view_mode=self._view_mode,
         )
 
+    def _orig_cache_key(self, page_cfg: PageConfig) -> str:
+        return f"{page_cfg.page_id}|{self._preview_dpi}"
+
     def set_view_mode(self, mode: str) -> None:
+        self._cancel_inflight_preview(revert_mode=False)
+        self._prev_view_mode = self._view_mode
         self._view_mode = mode
         self._clear_hq_tile()
         self._loupe_hq_image = None
-        if mode == "cleaned" and self._page is not None:
-            self._ensure_cleaned_pixmap(self._page)
+
+        page = self._page
+        if page is None:
+            self.update()
+            return
+
+        if mode == "cleaned":
+            ckey = self._cleaned_cache_key(page)
+            if ckey in self._cleaned_pixmap_cache:
+                self._cleaned_pixmap_cache.move_to_end(ckey)
+                self._schedule_hq_tile()
+                self.update()
+                self.preview_task_finished.emit("cleaned", True, 0)
+            else:
+                self._start_preview_worker("cleaned", kind="cleaned")
+                self.update()
+        elif mode == "highlight":
+            self._rebuild_highlight_cache()
+            okey = self._orig_cache_key(page)
+            if okey in self._orig_pixmap_cache:
+                self._orig_pixmap_cache.move_to_end(okey)
+                self._schedule_hq_tile()
+                self.update()
+                self.preview_task_finished.emit(
+                    "highlight", True, len(self._cached_highlight_rects)
+                )
+            else:
+                self._start_preview_worker("highlight", kind="highlight")
+                self.update()
+        else:
+            # Original view
+            okey = self._orig_cache_key(page)
+            if okey in self._orig_pixmap_cache:
+                self._orig_pixmap_cache.move_to_end(okey)
+                self._schedule_hq_tile()
+                self.update()
+                self.preview_task_finished.emit("original", True, 0)
+            else:
+                self._start_preview_worker("original", kind="original")
+                self.update()
+
+    def _start_preview_worker(self, mode: str, kind: str) -> None:
+        page = self._page
+        if page is None:
+            return
+        self._cancel_inflight_preview(revert_mode=False)
+        self._preview_req_id += 1
+        req_id = self._preview_req_id
+        self._preview_kind = kind
+        cancel_ev = threading.Event()
+        self._preview_cancel = cancel_ev
+
+        cache_key = (
+            self._cleaned_cache_key(page) if mode == "cleaned" else self._orig_cache_key(page)
+        )
+        detail = f"P{page.page_index + 1} · {self._preview_dpi} DPI"
+        self.preview_task_started.emit(kind, detail, True)
+
+        worker = _PreviewRenderWorker(
+            req_id=req_id,
+            mode=mode,
+            cache_key=cache_key,
+            pdf_path=page.pdf_path,
+            page_index=page.page_index,
+            hatch_settings=page.hatch,
+            preview_dpi=self._preview_dpi,
+            cancel_event=cancel_ev,
+            parent=self,
+        )
+        worker.progress.connect(self._on_preview_worker_progress)
+        worker.completed.connect(self._on_preview_worker_completed)
+        worker.cancelled.connect(self._on_preview_worker_cancelled)
+        worker.failed.connect(self._on_preview_worker_failed)
+        self._preview_worker = worker
+        worker.start()
+
+    def _on_preview_worker_progress(self, req_id: int, frac: float, detail: str) -> None:
+        if req_id != self._preview_req_id:
+            return
+        self.preview_task_progress.emit(frac, detail)
+
+    def _on_preview_worker_completed(
+        self,
+        req_id: int,
+        mode: str,
+        cache_key: str,
+        pdf_bytes: object,
+        qimg: object,
+        used_scale: float,
+    ) -> None:
+        if req_id != self._preview_req_id:
+            return
+        self._preview_worker = None
+        self._preview_cancel = None
+
+        pm = QPixmap.fromImage(qimg) if isinstance(qimg, QImage) else None
+        if mode == "cleaned":
+            if isinstance(pdf_bytes, (bytes, bytearray)) and pdf_bytes:
+                try:
+                    old = self._cleaned_doc_cache.pop(cache_key, None)
+                    if old is not None:
+                        old.close()
+                    self._cleaned_doc_cache[cache_key] = fitz.open(
+                        stream=bytes(pdf_bytes), filetype="pdf"
+                    )
+                    while len(self._cleaned_doc_cache) > 3:
+                        _, evicted = self._cleaned_doc_cache.popitem(last=False)
+                        try:
+                            evicted.close()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            if pm is not None:
+                self._cleaned_pixmap_cache[cache_key] = (pm, used_scale)
+                while len(self._cleaned_pixmap_cache) > 2:
+                    self._cleaned_pixmap_cache.popitem(last=False)
+        else:
+            if pm is not None:
+                self._orig_pixmap_cache[cache_key] = (pm, used_scale)
+                while len(self._orig_pixmap_cache) > 3:
+                    self._orig_pixmap_cache.popitem(last=False)
+
+        self._prev_view_mode = self._view_mode
         self._schedule_hq_tile()
         self.update()
+        hl_count = len(self._cached_highlight_rects) if mode == "highlight" else 0
+        self.preview_task_finished.emit(self._preview_kind or mode, False, hl_count)
+
+    def _on_preview_worker_cancelled(self, req_id: int) -> None:
+        if req_id != self._preview_req_id:
+            return
+        self._preview_worker = None
+        self._preview_cancel = None
+        self.preview_task_cancelled.emit()
+
+    def _on_preview_worker_failed(self, req_id: int, _err: str) -> None:
+        if req_id != self._preview_req_id:
+            return
+        self._preview_worker = None
+        self._preview_cancel = None
+        self.preview_task_cancelled.emit()
+
+    def _run_debounced_reclean(self) -> None:
+        if self._view_mode == "cleaned" and self._page is not None:
+            self._start_preview_worker("cleaned", kind="cleaned")
 
     def invalidate_cleaned_preview(self, page: Optional[PageConfig] = None) -> None:
         target = page or self._page
@@ -230,9 +556,8 @@ class PdfPreviewCanvas(QWidget):
         self._loupe_hq_image = None
         if target is self._page:
             self._rebuild_highlight_cache()
-        if self._view_mode == "cleaned" and self._page is not None:
-            self._ensure_cleaned_pixmap(self._page)
-            self._schedule_hq_tile()
+        if self._view_mode == "cleaned" and target is self._page:
+            self._reclean_timer.start()
         self.update()
 
     def start_pick_mode(self) -> None:
@@ -354,20 +679,11 @@ class PdfPreviewCanvas(QWidget):
 
     def _render_fitz_page(self, page: fitz.Page) -> Tuple[QPixmap, float]:
         """Render full page at configured DPI (default 300 DPI), balanced with crisp vector tiles on zoom."""
-        target_scale = self._preview_dpi / 72.0
-        max_dim = max(page.rect.width, page.rect.height, 1.0)
-        max_px = 3600.0 if self._preview_dpi <= 150 else (6200.0 if self._preview_dpi <= 300 else 8400.0)
-        scale = min(target_scale, max_px / max_dim)
-        scale = max(scale, 1.0)
-        mat = fitz.Matrix(scale, scale)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        qimg = QImage(
-            pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
-        ).copy()
+        qimg, scale = _render_fitz_page_to_qimage(page, self._preview_dpi)
         return QPixmap.fromImage(qimg), scale
 
     def _ensure_original_pixmap(self, page_cfg: PageConfig) -> Tuple[Optional[QPixmap], float]:
-        key = f"{page_cfg.page_id}|{self._preview_dpi}"
+        key = self._orig_cache_key(page_cfg)
         if key in self._orig_pixmap_cache:
             self._orig_pixmap_cache.move_to_end(key)
             return self._orig_pixmap_cache[key]
@@ -397,19 +713,25 @@ class PdfPreviewCanvas(QWidget):
         self._hq_tile_meta = None
 
     def _schedule_hq_tile(self) -> None:
-        if self._page is None:
+        if self._page is None or self.is_preview_busy():
             return
         self._tile_timer.start()
 
     def _render_high_zoom_tile(self) -> None:
         """Render visible viewport slice directly from cached DisplayList when zoomed past base DPI."""
-        if self._page is None or self._is_panning:
+        if self._page is None or self._is_panning or self.is_preview_busy():
             return
         page = self._page
         if self._view_mode == "cleaned":
-            _, base_scale = self._ensure_cleaned_pixmap(page)
+            ckey = self._cleaned_cache_key(page)
+            if ckey not in self._cleaned_pixmap_cache:
+                return
+            _, base_scale = self._cleaned_pixmap_cache[ckey]
         else:
-            _, base_scale = self._ensure_original_pixmap(page)
+            okey = self._orig_cache_key(page)
+            if okey not in self._orig_pixmap_cache:
+                return
+            _, base_scale = self._orig_pixmap_cache[okey]
 
         dpr = float(self.devicePixelRatioF() or 1.0)
         needed_scale = self._zoom * dpr
@@ -448,7 +770,7 @@ class PdfPreviewCanvas(QWidget):
 
     # ---- Debounced vector-crisp Loupe (called ONLY after cursor settles 55ms!) ----
     def _render_hq_loupe(self) -> None:
-        if not self._pick_active or self._page is None or self._is_panning:
+        if not self._pick_active or self._page is None or self._is_panning or self.is_preview_busy():
             return
         pt = self._snapped_pt or self._hover_pt
         if pt is None:
@@ -494,10 +816,23 @@ class PdfPreviewCanvas(QWidget):
             return
 
         page = self._page
+        pm: Optional[QPixmap] = None
         if self._view_mode == "cleaned":
-            pm, _ = self._ensure_cleaned_pixmap(page)
+            ckey = self._cleaned_cache_key(page)
+            cached_clean = self._cleaned_pixmap_cache.get(ckey)
+            if cached_clean is not None:
+                pm = cached_clean[0]
+            else:
+                # Never block paintEvent while async Cleaned worker is running; show original underneath
+                cached_orig = self._orig_pixmap_cache.get(self._orig_cache_key(page))
+                if cached_orig is not None:
+                    pm = cached_orig[0]
         else:
-            pm, _ = self._ensure_original_pixmap(page)
+            cached_orig = self._orig_pixmap_cache.get(self._orig_cache_key(page))
+            if cached_orig is not None:
+                pm = cached_orig[0]
+            elif not self.is_preview_busy():
+                pm, _ = self._ensure_original_pixmap(page)
 
         sheet_rect = QRectF(
             self._pan_x,
