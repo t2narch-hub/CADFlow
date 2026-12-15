@@ -141,7 +141,8 @@ class FilesPagesPanel(QFrame):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("leftSidebar")
-        self.setFixedWidth(258)
+        self.setMinimumWidth(210)
+        self.setMaximumWidth(640)
 
         self._lang = "en"
         self._pages: List[PageConfig] = []
@@ -166,19 +167,6 @@ class FilesPagesPanel(QFrame):
         hdr.addWidget(self.lbl_count)
         layout.addLayout(hdr)
 
-        # Quick select row
-        sel_row = QHBoxLayout()
-        self.btn_all = QPushButton()
-        self.btn_all.setObjectName("ghostBtn")
-        self.btn_all.clicked.connect(lambda: self._set_all_selected(True))
-        self.btn_none = QPushButton()
-        self.btn_none.setObjectName("ghostBtn")
-        self.btn_none.clicked.connect(lambda: self._set_all_selected(False))
-        sel_row.addWidget(self.btn_all)
-        sel_row.addWidget(self.btn_none)
-        sel_row.addStretch()
-        layout.addLayout(sel_row)
-
         # Tree (persistent items — never destroyed inside itemChanged/itemClicked!)
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
@@ -186,9 +174,24 @@ class FilesPagesPanel(QFrame):
         self.tree.setRootIsDecorated(False)
         self.tree.setItemsExpandable(False)
         self.tree.setExpandsOnDoubleClick(False)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.tree.itemClicked.connect(self._on_item_clicked)
         self.tree.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.tree, 1)
+
+        # Bottom Quick Select All / Unselect All buttons (matching right inspector buttons)
+        sel_row = QHBoxLayout()
+        sel_row.setSpacing(6)
+        self.btn_all = QPushButton()
+        self.btn_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_all.clicked.connect(lambda: self._set_all_selected(True))
+        self.btn_none = QPushButton()
+        self.btn_none.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_none.clicked.connect(lambda: self._set_all_selected(False))
+        sel_row.addWidget(self.btn_all, 1)
+        sel_row.addWidget(self.btn_none, 1)
+        layout.addLayout(sel_row)
 
         # Drop hint footer
         self.lbl_drop = QLabel()

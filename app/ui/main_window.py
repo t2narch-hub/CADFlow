@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSplitter,
     QTabBar,
     QVBoxLayout,
     QWidget,
@@ -257,16 +258,23 @@ class MainWindow(QMainWindow):
 
         root_layout.addWidget(header)
 
-        # ---- MAIN 3-PANEL BODY ----
+        # ---- MAIN 3-PANEL BODY (RESIZABLE LEFT SIDEBAR VIA QSPLITTER) ----
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
-        # Left Sidebar
+        self._ui_settings = QSettings("CADFlowAEC", "CADFlow")
+        saved_left_w = max(210, min(600, int(self._ui_settings.value("ui/left_sidebar_width", 272))))
+
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.setHandleWidth(5)
+
+        # Left Sidebar (resizable by dragging splitter handle)
         self.left_panel = FilesPagesPanel()
         self.left_panel.page_clicked.connect(self.open_page_tab)
         self.left_panel.selection_changed.connect(self._on_selection_changed)
-        body.addWidget(self.left_panel)
+        self.main_splitter.addWidget(self.left_panel)
 
         # Center Workspace: Multi-Tab Bar + Canvas + Floating HUD Bar
         center = QWidget()
@@ -283,17 +291,18 @@ class MainWindow(QMainWindow):
         tl.setSpacing(4)
 
         self.tab_bar = QTabBar()
-        self.tab_bar.setTabsClosable(True)
+        self.tab_bar.setTabsClosable(False)  # Custom spacious hover-glow close button per tab
         self.tab_bar.setMovable(True)
         self.tab_bar.setExpanding(False)
         self.tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
         self.tab_bar.currentChanged.connect(self._on_tab_current_changed)
-        self.tab_bar.tabCloseRequested.connect(self._on_tab_close_requested)
+        self.tab_bar.tabMoved.connect(self._on_tab_moved)
         tl.addWidget(self.tab_bar, 1)
 
         self.btn_add_tab = QPushButton("+")
         self.btn_add_tab.setObjectName("addTabBtn")
         self.btn_add_tab.setFixedSize(28, 28)
+        self.btn_add_tab.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add_tab.clicked.connect(self._show_add_tab_menu)
         tl.addWidget(self.btn_add_tab)
 
@@ -388,7 +397,12 @@ class MainWindow(QMainWindow):
         hudl.addWidget(self.btn_fit)
         center_layout.addWidget(hud_bar)
 
-        body.addWidget(center, 1)
+        self.main_splitter.addWidget(center)
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
+        self.main_splitter.setSizes([saved_left_w, max(600, 1060 - saved_left_w)])
+        self.main_splitter.splitterMoved.connect(self._on_splitter_moved)
+        body.addWidget(self.main_splitter, 1)
 
         # Right Inspector Panel
         self.inspector = InspectorPanel()
@@ -650,6 +664,11 @@ class MainWindow(QMainWindow):
             self._rebuild_sidebar()
         self._update_export_count()
 
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        sizes = self.main_splitter.sizes()
+        if sizes and sizes[0] >= 210:
+            self._ui_settings.setValue("ui/left_sidebar_width", sizes[0])
+
     # ---- Multi-Tab Project Management ----
     def _save_current_tab_camera(self) -> None:
         if self._active_page_id is not None:
@@ -658,6 +677,36 @@ class MainWindow(QMainWindow):
     def _tab_label(self, pc: PageConfig) -> str:
         tag = "⚠ SCAN" if pc.is_scan else f"1:{pc.scale.scale_denominator:g}"
         return f"{pc.short_tab_title}  [{tag}]"
+
+    def _make_tab_close_button(self, page_id: str) -> QWidget:
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        wl = QHBoxLayout(wrap)
+        wl.setContentsMargins(6, 0, 4, 0)
+        wl.setSpacing(0)
+        btn = QPushButton("✕")
+        btn.setObjectName("tabCloseBtn")
+        btn.setFixedSize(20, 20)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tr(self._lang, "close_tab_tip"))
+        btn.clicked.connect(lambda _=False, pid=page_id: self._close_tab_by_id(pid))
+        wl.addWidget(btn)
+        return wrap
+
+    def _close_tab_by_id(self, page_id: str) -> None:
+        for i in range(self.tab_bar.count()):
+            if self.tab_bar.tabData(i) == page_id:
+                self._on_tab_close_requested(i)
+                return
+
+    def _on_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
+        if self._syncing_tabs:
+            return
+        self._open_tabs = [
+            self.tab_bar.tabData(i)
+            for i in range(self.tab_bar.count())
+            if self.tab_bar.tabData(i)
+        ]
 
     def _rebuild_tab_bar(self) -> None:
         self._syncing_tabs = True
@@ -670,6 +719,9 @@ class MainWindow(QMainWindow):
             idx = self.tab_bar.addTab(self._tab_label(pc))
             self.tab_bar.setTabData(idx, pid)
             self.tab_bar.setTabToolTip(idx, f"{pc.pdf_path} (Page {pc.page_index + 1})")
+            self.tab_bar.setTabButton(
+                idx, QTabBar.ButtonPosition.RightSide, self._make_tab_close_button(pid)
+            )
         if self._active_page_id in self._open_tabs:
             self.tab_bar.setCurrentIndex(self._open_tabs.index(self._active_page_id))
         self._syncing_tabs = False

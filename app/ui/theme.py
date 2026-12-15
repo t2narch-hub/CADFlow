@@ -295,7 +295,7 @@ def build_stylesheet(dark: bool = False) -> str:
         background-color: {p['primary']};
         color: {p['primary_fg']};
     }}
-    /* Modern Rounded Tabs with Clean SVG Close Button (replaces Qt orange square) */
+    /* Modern Rounded Tabs with Spacious, Interactive Close Button */
     QTabBar {{
         background-color: {p['sidebar']};
     }}
@@ -305,9 +305,9 @@ def build_stylesheet(dark: bool = False) -> str:
         border: 1px solid transparent;
         border-radius: 8px;
         margin: 4px 2px 4px 4px;
-        padding: 5px 10px;
-        min-width: 115px;
-        max-width: 230px;
+        padding: 5px 8px 5px 12px;
+        min-width: 132px;
+        max-width: 265px;
     }}
     QTabBar::tab:hover {{
         background-color: {p['secondary']};
@@ -320,16 +320,30 @@ def build_stylesheet(dark: bool = False) -> str:
         border: 1px solid {p['border']};
         border-top: 2px solid {p['primary']};
     }}
-    QTabBar::close-button {{
-        image: url("{close_svg}");
-        subcontrol-position: right;
-        border-radius: 4px;
-        padding: 2px;
-        width: 14px;
-        height: 14px;
+    QPushButton#tabCloseBtn {{
+        background-color: transparent;
+        color: {p['muted']};
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 0px;
+        font-size: 11px;
+        font-weight: 700;
     }}
-    QTabBar::close-button:hover {{
-        background-color: {p['secondary']};
+    QPushButton#tabCloseBtn:hover {{
+        background-color: {'#4b5668' if dark else '#dbeafe'};
+        color: {'#ffffff' if dark else p['primary']};
+        border: 1px solid {p['primary']};
+    }}
+    QPushButton#tabCloseBtn:pressed {{
+        background-color: {p['primary']};
+        color: {p['primary_fg']};
+        border: 1px solid {p['primary']};
+    }}
+    QSplitter::handle {{
+        background-color: {p['border']};
+    }}
+    QSplitter::handle:hover {{
+        background-color: {p['primary']};
     }}
     /* Unified 8px Inputs & Dropdowns with Crisp SVG Chevron */
     QComboBox, QLineEdit {{

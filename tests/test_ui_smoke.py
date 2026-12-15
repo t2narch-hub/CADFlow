@@ -170,16 +170,55 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     qapp.processEvents()
     assert win.left_panel._items_by_id[other_pid] is other_item
 
+    # Verify instant zero-recalculation cache hit when switching tabs in Cleaned mode
+    tab1_id = win._pages[0].page_id
+    tab2_id = win._pages[1].page_id
+    win.open_page_tab(tab1_id)
+    win._set_view_mode("cleaned")
+    deadline = _time.monotonic() + 4.0
+    while win.canvas.is_preview_busy() and _time.monotonic() < deadline:
+        qapp.processEvents()
+        _time.sleep(0.02)
+    assert not win.canvas.is_preview_busy()
+
+    # Switch to Tab 2 (triggers clean for Tab 2)
+    win.open_page_tab(tab2_id)
+    win._set_view_mode("cleaned")
+    deadline = _time.monotonic() + 4.0
+    while win.canvas.is_preview_busy() and _time.monotonic() < deadline:
+        qapp.processEvents()
+        _time.sleep(0.02)
+    assert not win.canvas.is_preview_busy()
+
+    # Switch BACK to Tab 1 -> MUST be an instant RAM cache hit (ZERO recalculation!)
+    win.open_page_tab(tab1_id)
+    qapp.processEvents()
+    assert win.canvas.is_preview_busy() is False
+    assert len(win.canvas._cleaned_bytes_cache) >= 2
+
+    # Verify resizable left sidebar splitter + bottom Select All / Unselect All labels
+    assert win.main_splitter.count() == 2
+    assert win.left_panel.minimumWidth() <= 220
+    assert win.left_panel.maximumWidth() >= 500
+    assert win.left_panel.btn_all.text() == "Select All"
+    assert win.left_panel.btn_none.text() == "Unselect All"
+
+    # Verify custom spacious tab close button exists on each tab
+    from PySide6.QtWidgets import QTabBar
+    assert win.tab_bar.tabButton(0, QTabBar.ButtonPosition.RightSide) is not None
+
     # Test EN <-> VI language toggle & Light <-> Dark Grey theme toggle
     win._toggle_lang()
     assert win._lang == "vi"
+    assert win.left_panel.btn_all.text() == "Chọn tất cả"
+    assert win.left_panel.btn_none.text() == "Bỏ chọn tất cả"
     win._set_theme(True)
     assert win._dark_theme is True
     win._set_theme(False)
     assert win._dark_theme is False
 
-    # Close a tab cleanly
-    win._on_tab_close_requested(2)
+    # Close a tab cleanly via _close_tab_by_id
+    win._close_tab_by_id(win._pages[2].page_id)
     assert win.tab_bar.count() == 2
 
     win.close()
