@@ -1,0 +1,75 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Test & Build CADFlow.exe (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run automated test suite (Windows)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONPATH: .
+        run: pytest -v
+
+      - name: Build standalone CADFlow.exe
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir --name "CADFlow" `
+            --collect-submodules "pikepdf" `
+            --collect-data "pikepdf" `
+            --collect-submodules "ezdxf" `
+            --collect-data "ezdxf" `
+            --hidden-import "pymupdf" `
+            --hidden-import "fitz" `
+            main.py
+
+      - name: Package CADFlow-Windows.zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\CADFlow\*" -DestinationPath "CADFlow-Windows.zip" -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CADFlow-Windows
+          path: CADFlow-Windows.zip
+          retention-days: 30
+
+      - name: Publish / Update Latest Windows Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "latest"
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $notes = "Automated Windows x64 build from commit ``$shortSha``. Download **CADFlow-Windows.zip**, extract, and run **CADFlow.exe** (no Python or AutoCAD required)."
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "CADFlow-Windows.zip" --clobber
+            gh release edit $tag --notes $notes --target main
+          } else {
+            gh release create $tag "CADFlow-Windows.zip" --title "CADFlow Latest (Windows .exe)" --notes $notes --target main
+          }

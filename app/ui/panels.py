@@ -1,0 +1,770 @@
+"""Left Files/Pages Sidebar, Right Inspector Panel, and Pick 2 Points Calibration Dialog."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.i18n import tr
+from app.models import (
+    STANDARD_SCALES,
+    ExportOptions,
+    PageConfig,
+)
+
+
+class PickScaleDialog(QDialog):
+    """Modal dialog shown after picking 2 points on the PDF canvas."""
+
+    def __init__(
+        self,
+        paper_dist_mm: float,
+        unit: str,
+        current_scale: float,
+        lang: str,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._paper_mm = max(paper_dist_mm, 0.01)
+        self._unit = unit
+        self._lang = lang
+        self.calculated_scale: Optional[float] = None
+        self.repick_requested: bool = False
+
+        self.setWindowTitle(tr(lang, "pick_modal_title"))
+        self.setMinimumWidth(340)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 16)
+
+        row_paper = QHBoxLayout()
+        lbl_p = QLabel(tr(lang, "measured_paper"))
+        lbl_p.setObjectName("mutedLabel")
+        val_p = QLabel(f"{self._paper_mm:.2f} mm")
+        val_p.setStyleSheet("font-family: Consolas, monospace; font-weight: 600;")
+        row_paper.addWidget(lbl_p)
+        row_paper.addStretch()
+        row_paper.addWidget(val_p)
+        layout.addLayout(row_paper)
+
+        lbl_real = QLabel(tr(lang, "enter_real_dist", unit=unit))
+        layout.addWidget(lbl_real)
+
+        self.spin_real = QDoubleSpinBox()
+        self.spin_real.setRange(0.001, 10_000_000.0)
+        self.spin_real.setDecimals(3 if unit == "m" else 1)
+        est_mm = self._paper_mm * current_scale
+        self.spin_real.setValue(round(est_mm / 1000.0, 3) if unit == "m" else round(est_mm, 1))
+        self.spin_real.valueChanged.connect(self._update_preview)
+        layout.addWidget(self.spin_real)
+
+        self.lbl_preview = QLabel("")
+        self.lbl_preview.setObjectName("mutedLabel")
+        self.lbl_preview.setStyleSheet("font-family: Consolas, monospace; padding: 6px;")
+        layout.addWidget(self.lbl_preview)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_repick = QPushButton(tr(lang, "repick"))
+        btn_repick.clicked.connect(self._on_repick)
+        btn_apply = QPushButton(tr(lang, "apply_scale"))
+        btn_apply.setObjectName("primaryBtn")
+        btn_apply.clicked.connect(self._on_apply)
+        btn_row.addWidget(btn_repick)
+        btn_row.addWidget(btn_apply)
+        layout.addLayout(btn_row)
+
+        self._update_preview()
+
+    def _compute_ratio(self) -> float:
+        val = self.spin_real.value()
+        real_mm = val * 1000.0 if self._unit == "m" else val
+        return max(real_mm / self._paper_mm, 0.01)
+
+    def _update_preview(self) -> None:
+        ratio = self._compute_ratio()
+        nearest = min(STANDARD_SCALES, key=lambda s: abs(s - ratio))
+        self.lbl_preview.setText(
+            tr(self._lang, "calc_preview", ratio=ratio, nearest=int(nearest))
+        )
+
+    def _on_repick(self) -> None:
+        self.repick_requested = True
+        self.reject()
+
+    def _on_apply(self) -> None:
+        self.calculated_scale = round(self._compute_ratio(), 4)
+        self.accept()
+
+
+class FilesPagesPanel(QFrame):
+    """Left sidebar showing loaded PDFs, pages, scan badges, selection checkboxes, and open-tab dots."""
+
+    page_clicked = Signal(str)  # page_id
+    selection_changed = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("leftSidebar")
+        self.setFixedWidth(258)
+
+        self._lang = "en"
+        self._pages: List[PageConfig] = []
+        self._building = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        # Header
+        hdr = QHBoxLayout()
+        self.lbl_title = QLabel()
+        self.lbl_title.setObjectName("sectionTitle")
+        self.lbl_count = QLabel("0 / 0")
+        self.lbl_count.setObjectName("mutedLabel")
+        hdr.addWidget(self.lbl_title)
+        hdr.addStretch()
+        hdr.addWidget(self.lbl_count)
+        layout.addLayout(hdr)
+
+        # Quick select row
+        sel_row = QHBoxLayout()
+        self.btn_all = QPushButton()
+        self.btn_all.setObjectName("ghostBtn")
+        self.btn_all.clicked.connect(lambda: self._set_all_selected(True))
+        self.btn_none = QPushButton()
+        self.btn_none.setObjectName("ghostBtn")
+        self.btn_none.clicked.connect(lambda: self._set_all_selected(False))
+        sel_row.addWidget(self.btn_all)
+        sel_row.addWidget(self.btn_none)
+        sel_row.addStretch()
+        layout.addLayout(sel_row)
+
+        # Tree
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setIndentation(14)
+        self.tree.itemClicked.connect(self._on_item_clicked)
+        self.tree.itemChanged.connect(self._on_item_changed)
+        layout.addWidget(self.tree, 1)
+
+        # Drop hint footer
+        self.lbl_drop = QLabel()
+        self.lbl_drop.setObjectName("mutedLabel")
+        self.lbl_drop.setWordWrap(True)
+        self.lbl_drop.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_drop.setStyleSheet(
+            "border: 1px dashed #334155; border-radius: 8px; padding: 10px;"
+        )
+        layout.addWidget(self.lbl_drop)
+
+        self.retranslate("en")
+
+    def retranslate(self, lang: str) -> None:
+        self._lang = lang
+        self.lbl_title.setText(tr(lang, "files_pages"))
+        self.btn_all.setText(tr(lang, "select_all"))
+        self.btn_none.setText(tr(lang, "select_none"))
+        self.lbl_drop.setText(tr(lang, "drop_hint"))
+
+    def rebuild(
+        self,
+        pages: Sequence[PageConfig],
+        active_page_id: Optional[str],
+        open_tab_ids: Set[str],
+    ) -> None:
+        self._pages = list(pages)
+        self._building = True
+        self.tree.clear()
+
+        grouped: Dict[str, List[PageConfig]] = {}
+        for p in self._pages:
+            grouped.setdefault(p.pdf_path, []).append(p)
+
+        selected_count = sum(1 for p in self._pages if p.selected)
+        self.lbl_count.setText(f"{selected_count} / {len(self._pages)}")
+
+        for pdf_path, file_pages in grouped.items():
+            file_item = QTreeWidgetItem([Path(pdf_path).name])
+            file_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            file_item.setToolTip(0, pdf_path)
+            self.tree.addTopLevelItem(file_item)
+
+            for p in file_pages:
+                dot = "● " if p.page_id in open_tab_ids else ""
+                scan_tag = "  ⚠ SCAN" if p.is_scan else f"  1:{p.scale.scale_denominator:g}"
+                label = (
+                    f"{dot}P{p.page_index + 1} · {p.sheet_name} "
+                    f"({p.width_mm:.0f}×{p.height_mm:.0f}){scan_tag}"
+                )
+                child = QTreeWidgetItem([label])
+                child.setData(0, Qt.ItemDataRole.UserRole, p.page_id)
+                child.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                child.setCheckState(
+                    0, Qt.CheckState.Checked if p.selected else Qt.CheckState.Unchecked
+                )
+                file_item.addChild(child)
+                if p.page_id == active_page_id:
+                    child.setSelected(True)
+
+            file_item.setExpanded(True)
+
+        self._building = False
+
+    def _set_all_selected(self, value: bool) -> None:
+        for p in self._pages:
+            p.selected = value and not p.is_scan if value else False
+        self.selection_changed.emit()
+
+    def _on_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        pid = item.data(0, Qt.ItemDataRole.UserRole)
+        if pid:
+            self.page_clicked.emit(pid)
+
+    def _on_item_changed(self, item: QTreeWidgetItem, _col: int) -> None:
+        if self._building:
+            return
+        pid = item.data(0, Qt.ItemDataRole.UserRole)
+        if not pid:
+            return
+        checked = item.checkState(0) == Qt.CheckState.Checked
+        for p in self._pages:
+            if p.page_id == pid:
+                p.selected = checked
+                break
+        selected_count = sum(1 for p in self._pages if p.selected)
+        self.lbl_count.setText(f"{selected_count} / {len(self._pages)}")
+        self.selection_changed.emit()
+
+
+class InspectorPanel(QFrame):
+    """Right studio inspector for Solid Hatch settings, Metric Scale 1:1, and Export controls."""
+
+    hatch_changed = Signal()
+    scale_changed = Signal()
+    pick_2_points_clicked = Signal()
+    apply_scale_all_clicked = Signal()
+    apply_hatch_all_clicked = Signal()
+    export_clicked = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("rightInspector")
+        self.setFixedWidth(316)
+
+        self._lang = "en"
+        self._page: Optional[PageConfig] = None
+        self._syncing = False
+        self._output_dir: Optional[str] = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll_body = QWidget()
+        body_layout = QVBoxLayout(scroll_body)
+        body_layout.setContentsMargins(10, 10, 10, 10)
+        body_layout.setSpacing(10)
+
+        # ---- CARD 1: SOLID HATCH ----
+        card1 = QFrame()
+        card1.setObjectName("inspectorCard")
+        c1 = QVBoxLayout(card1)
+        c1.setContentsMargins(12, 10, 12, 12)
+        c1.setSpacing(8)
+
+        c1_hdr = QHBoxLayout()
+        b1 = QLabel("1")
+        b1.setObjectName("stepBadge")
+        b1.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sec_hatch = QLabel()
+        self.lbl_sec_hatch.setObjectName("sectionTitle")
+        self.chk_enable_hatch = QCheckBox()
+        self.chk_enable_hatch.setChecked(True)
+        self.chk_enable_hatch.toggled.connect(self._on_hatch_ui_changed)
+        c1_hdr.addWidget(b1)
+        c1_hdr.addWidget(self.lbl_sec_hatch)
+        c1_hdr.addStretch()
+        c1_hdr.addWidget(self.chk_enable_hatch)
+        c1.addLayout(c1_hdr)
+
+        # Small detail guard slider
+        guard_row = QHBoxLayout()
+        self.lbl_guard = QLabel()
+        self.lbl_guard.setObjectName("mutedLabel")
+        self.lbl_guard_val = QLabel("2.5 mm²")
+        self.lbl_guard_val.setStyleSheet("font-family: Consolas, monospace; font-weight: 600;")
+        guard_row.addWidget(self.lbl_guard)
+        guard_row.addStretch()
+        guard_row.addWidget(self.lbl_guard_val)
+        c1.addLayout(guard_row)
+
+        self.slider_min_area = QSlider(Qt.Orientation.Horizontal)
+        self.slider_min_area.setRange(0, 20)  # 0.0 to 10.0 mm² in 0.5 steps
+        self.slider_min_area.setValue(5)
+        self.slider_min_area.valueChanged.connect(self._on_hatch_ui_changed)
+        c1.addWidget(self.slider_min_area)
+
+        self.lbl_guard_hint = QLabel()
+        self.lbl_guard_hint.setWordWrap(True)
+        c1.addWidget(self.lbl_guard_hint)
+
+        self.chk_keep_outlines = QCheckBox()
+        self.chk_keep_outlines.setChecked(True)
+        self.chk_keep_outlines.toggled.connect(self._on_hatch_ui_changed)
+        c1.addWidget(self.chk_keep_outlines)
+
+        self.chk_remove_shading = QCheckBox()
+        self.chk_remove_shading.setChecked(True)
+        self.chk_remove_shading.toggled.connect(self._on_hatch_ui_changed)
+        c1.addWidget(self.chk_remove_shading)
+
+        self.chk_remove_semi = QCheckBox()
+        self.chk_remove_semi.setChecked(True)
+        self.chk_remove_semi.toggled.connect(self._on_hatch_ui_changed)
+        c1.addWidget(self.chk_remove_semi)
+
+        self.chk_remove_raster = QCheckBox()
+        self.chk_remove_raster.setChecked(False)
+        self.chk_remove_raster.toggled.connect(self._on_hatch_ui_changed)
+        c1.addWidget(self.chk_remove_raster)
+
+        # Detected color palette
+        col_hdr = QHBoxLayout()
+        self.lbl_colors = QLabel()
+        self.lbl_colors.setObjectName("mutedLabel")
+        self.btn_reset_colors = QPushButton()
+        self.btn_reset_colors.setObjectName("ghostBtn")
+        self.btn_reset_colors.clicked.connect(self._on_reset_colors)
+        col_hdr.addWidget(self.lbl_colors)
+        col_hdr.addStretch()
+        col_hdr.addWidget(self.btn_reset_colors)
+        c1.addLayout(col_hdr)
+
+        self.color_list_container = QVBoxLayout()
+        self.color_list_container.setSpacing(4)
+        c1.addLayout(self.color_list_container)
+
+        self.btn_apply_hatch_all = QPushButton()
+        self.btn_apply_hatch_all.clicked.connect(self.apply_hatch_all_clicked.emit)
+        c1.addWidget(self.btn_apply_hatch_all)
+
+        body_layout.addWidget(card1)
+
+        # ---- CARD 2: SCALE 1:1 (METRIC) ----
+        card2 = QFrame()
+        card2.setObjectName("inspectorCard")
+        c2 = QVBoxLayout(card2)
+        c2.setContentsMargins(12, 10, 12, 12)
+        c2.setSpacing(8)
+
+        c2_hdr = QHBoxLayout()
+        b2 = QLabel("2")
+        b2.setObjectName("stepBadge")
+        b2.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sec_scale = QLabel()
+        self.lbl_sec_scale.setObjectName("sectionTitle")
+        c2_hdr.addWidget(b2)
+        c2_hdr.addWidget(self.lbl_sec_scale)
+        c2_hdr.addStretch()
+
+        unit_box = QFrame()
+        unit_box.setObjectName("segmentedContainer")
+        ul = QHBoxLayout(unit_box)
+        ul.setContentsMargins(2, 2, 2, 2)
+        ul.setSpacing(2)
+        self.btn_unit_mm = QPushButton("mm")
+        self.btn_unit_mm.setObjectName("segBtn")
+        self.btn_unit_mm.setProperty("active", True)
+        self.btn_unit_mm.clicked.connect(lambda: self._set_unit("mm"))
+        self.btn_unit_m = QPushButton("m")
+        self.btn_unit_m.setObjectName("segBtn")
+        self.btn_unit_m.setProperty("active", False)
+        self.btn_unit_m.clicked.connect(lambda: self._set_unit("m"))
+        ul.addWidget(self.btn_unit_mm)
+        ul.addWidget(self.btn_unit_m)
+        c2_hdr.addWidget(unit_box)
+        c2.addLayout(c2_hdr)
+
+        scale_row = QHBoxLayout()
+        scale_col1 = QVBoxLayout()
+        self.lbl_preset = QLabel()
+        self.lbl_preset.setObjectName("mutedLabel")
+        self.combo_scale = QComboBox()
+        for s in STANDARD_SCALES:
+            self.combo_scale.addItem(f"1 : {int(s)}", s)
+        self.combo_scale.addItem("Custom", None)
+        self.combo_scale.setCurrentText("1 : 100")
+        self.combo_scale.currentIndexChanged.connect(self._on_preset_changed)
+        scale_col1.addWidget(self.lbl_preset)
+        scale_col1.addWidget(self.combo_scale)
+
+        scale_col2 = QVBoxLayout()
+        self.lbl_ratio = QLabel()
+        self.lbl_ratio.setObjectName("mutedLabel")
+        self.spin_scale = QDoubleSpinBox()
+        self.spin_scale.setRange(0.01, 100000.0)
+        self.spin_scale.setDecimals(2)
+        self.spin_scale.setValue(100.0)
+        self.spin_scale.valueChanged.connect(self._on_spin_scale_changed)
+        scale_col2.addWidget(self.lbl_ratio)
+        scale_col2.addWidget(self.spin_scale)
+
+        scale_row.addLayout(scale_col1)
+        scale_row.addLayout(scale_col2)
+        c2.addLayout(scale_row)
+
+        pick_row = QHBoxLayout()
+        self.btn_pick2 = QPushButton()
+        self.btn_pick2.setObjectName("pickBtn")
+        self.btn_pick2.setProperty("active", False)
+        self.btn_pick2.clicked.connect(self.pick_2_points_clicked.emit)
+        self.btn_apply_scale_all = QPushButton()
+        self.btn_apply_scale_all.clicked.connect(self.apply_scale_all_clicked.emit)
+        pick_row.addWidget(self.btn_pick2, 1)
+        pick_row.addWidget(self.btn_apply_scale_all)
+        c2.addLayout(pick_row)
+
+        body_layout.addWidget(card2)
+
+        # ---- CARD 3: EXPORT OUTPUT ----
+        card3 = QFrame()
+        card3.setObjectName("inspectorCard")
+        c3 = QVBoxLayout(card3)
+        c3.setContentsMargins(12, 10, 12, 12)
+        c3.setSpacing(8)
+
+        c3_hdr = QHBoxLayout()
+        b3 = QLabel("3")
+        b3.setObjectName("stepBadge")
+        b3.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sec_export = QLabel()
+        self.lbl_sec_export.setObjectName("sectionTitle")
+        c3_hdr.addWidget(b3)
+        c3_hdr.addWidget(self.lbl_sec_export)
+        c3_hdr.addStretch()
+        c3.addLayout(c3_hdr)
+
+        self.chk_export_pdf = QCheckBox()
+        self.chk_export_pdf.setChecked(True)
+        c3.addWidget(self.chk_export_pdf)
+
+        self.chk_export_dxf = QCheckBox()
+        self.chk_export_dxf.setChecked(True)
+        c3.addWidget(self.chk_export_dxf)
+
+        dxf_grid = QHBoxLayout()
+        lc = QVBoxLayout()
+        self.lbl_dxf_layers = QLabel()
+        self.lbl_dxf_layers.setObjectName("mutedLabel")
+        self.combo_layers = QComboBox()
+        self.combo_layers.addItem("Auto (PDF OCG)", "ocg")
+        self.combo_layers.addItem("Group by Color", "color")
+        self.combo_layers.addItem("Single Layer", "single")
+        lc.addWidget(self.lbl_dxf_layers)
+        lc.addWidget(self.combo_layers)
+
+        mc = QVBoxLayout()
+        self.lbl_multi_dxf = QLabel()
+        self.lbl_multi_dxf.setObjectName("mutedLabel")
+        self.combo_multi = QComboBox()
+        self.combo_multi.addItem("1 DXF / page", "split")
+        self.combo_multi.addItem("Combined 1 DXF", "combined")
+        mc.addWidget(self.lbl_multi_dxf)
+        mc.addWidget(self.combo_multi)
+
+        dxf_grid.addLayout(lc)
+        dxf_grid.addLayout(mc)
+        c3.addLayout(dxf_grid)
+
+        out_row = QHBoxLayout()
+        self.lbl_out_dir = QLabel()
+        self.lbl_out_dir.setObjectName("mutedLabel")
+        self.lbl_out_dir.setWordWrap(False)
+        self.btn_browse_out = QPushButton()
+        self.btn_browse_out.clicked.connect(self._choose_output_dir)
+        out_row.addWidget(self.lbl_out_dir, 1)
+        out_row.addWidget(self.btn_browse_out)
+        c3.addLayout(out_row)
+
+        body_layout.addWidget(card3)
+        body_layout.addStretch()
+
+        scroll.setWidget(scroll_body)
+        outer.addWidget(scroll, 1)
+
+        # Sticky bottom Export CTA
+        footer = QFrame()
+        fl = QVBoxLayout(footer)
+        fl.setContentsMargins(10, 8, 10, 10)
+        fl.setSpacing(6)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setVisible(False)
+        self.lbl_progress = QLabel("")
+        self.lbl_progress.setObjectName("mutedLabel")
+        self.lbl_progress.setVisible(False)
+        self.btn_export = QPushButton()
+        self.btn_export.setObjectName("primaryBtn")
+        self.btn_export.clicked.connect(self.export_clicked.emit)
+        fl.addWidget(self.lbl_progress)
+        fl.addWidget(self.progress_bar)
+        fl.addWidget(self.btn_export)
+        outer.addWidget(footer)
+
+        self.retranslate("en")
+
+    def retranslate(self, lang: str) -> None:
+        self._lang = lang
+        self.lbl_sec_hatch.setText(tr(lang, "sec_hatch"))
+        self.lbl_guard.setText(tr(lang, "small_detail_guard"))
+        self.chk_keep_outlines.setText(tr(lang, "keep_outlines"))
+        self.chk_remove_shading.setText(tr(lang, "remove_shading"))
+        self.chk_remove_semi.setText(tr(lang, "remove_semi"))
+        self.chk_remove_raster.setText(tr(lang, "remove_raster"))
+        self.lbl_colors.setText(tr(lang, "detected_colors"))
+        self.btn_reset_colors.setText(tr(lang, "reset"))
+        self.btn_apply_hatch_all.setText(tr(lang, "apply_hatch_all"))
+        self.lbl_sec_scale.setText(tr(lang, "sec_scale"))
+        self.lbl_preset.setText(tr(lang, "preset_scale"))
+        self.lbl_ratio.setText(tr(lang, "factor_ratio"))
+        self.set_pick_active(bool(self.btn_pick2.property("active")))
+        self.btn_apply_scale_all.setText(tr(lang, "apply_all_pages"))
+        self.lbl_sec_export.setText(tr(lang, "sec_export"))
+        self.chk_export_pdf.setText(tr(lang, "export_clean_pdf"))
+        self.chk_export_dxf.setText(tr(lang, "export_dxf"))
+        self.lbl_dxf_layers.setText(tr(lang, "dxf_layers"))
+        self.lbl_multi_dxf.setText(tr(lang, "multi_page_dxf"))
+        self.combo_layers.setItemText(0, tr(lang, "layer_ocg"))
+        self.combo_layers.setItemText(1, tr(lang, "layer_color"))
+        self.combo_layers.setItemText(2, tr(lang, "layer_single"))
+        self.combo_multi.setItemText(0, tr(lang, "multi_split"))
+        self.combo_multi.setItemText(1, tr(lang, "multi_combined"))
+        self.btn_browse_out.setText(tr(lang, "choose_folder"))
+        self._update_out_dir_label()
+        self._update_guard_hint()
+        if self._page is not None:
+            self._rebuild_color_checklist(self._page)
+
+    def set_export_count(self, selected_pages_count: int) -> None:
+        if selected_pages_count > 0:
+            self.btn_export.setEnabled(True)
+            self.btn_export.setText(tr(self._lang, "export_now", count=selected_pages_count))
+        else:
+            self.btn_export.setEnabled(False)
+            self.btn_export.setText(tr(self._lang, "export_none"))
+
+    def set_pick_active(self, active: bool) -> None:
+        self.btn_pick2.setProperty("active", active)
+        self.btn_pick2.setText(
+            tr(self._lang, "cancel_pick" if active else "pick_2_pts")
+        )
+        self.btn_pick2.style().unpolish(self.btn_pick2)
+        self.btn_pick2.style().polish(self.btn_pick2)
+
+    def bind_page(self, page: Optional[PageConfig]) -> None:
+        self._page = page
+        self._syncing = True
+        if page is None:
+            self._clear_color_checklist()
+            self._syncing = False
+            return
+
+        h = page.hatch
+        self.chk_enable_hatch.setChecked(h.enabled)
+        self.slider_min_area.setValue(int(round(h.min_area_mm2 * 2)))
+        self.lbl_guard_val.setText(f"{h.min_area_mm2:.1f} mm²")
+        self.chk_keep_outlines.setChecked(h.keep_outlines)
+        self.chk_remove_shading.setChecked(h.remove_shading)
+        self.chk_remove_semi.setChecked(h.remove_semi_transparent)
+        self.chk_remove_raster.setChecked(h.remove_raster_images)
+        self._update_guard_hint()
+        self._rebuild_color_checklist(page)
+
+        s = page.scale
+        self.spin_scale.setValue(s.scale_denominator)
+        idx = self.combo_scale.findData(s.scale_denominator)
+        self.combo_scale.setCurrentIndex(idx if idx >= 0 else self.combo_scale.count() - 1)
+        self._sync_unit_buttons(s.unit)
+
+        self._syncing = False
+
+    def get_export_options(self) -> ExportOptions:
+        return ExportOptions(
+            export_clean_pdf=self.chk_export_pdf.isChecked(),
+            export_dxf=self.chk_export_dxf.isChecked(),
+            dxf_layer_mode=str(self.combo_layers.currentData()),
+            dxf_multi_page_mode=str(self.combo_multi.currentData()),
+            output_dir=self._output_dir,
+        )
+
+    def _clear_color_checklist(self) -> None:
+        while self.color_list_container.count():
+            item = self.color_list_container.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _rebuild_color_checklist(self, page: PageConfig) -> None:
+        self._clear_color_checklist()
+        if not page.color_groups:
+            lbl = QLabel("—")
+            lbl.setObjectName("mutedLabel")
+            self.color_list_container.addWidget(lbl)
+            return
+
+        for grp in page.color_groups[:14]:
+            row = QWidget()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(4, 2, 4, 2)
+            rl.setSpacing(6)
+
+            chk = QCheckBox()
+            chk.setChecked(grp.color_hex not in page.hatch.kept_color_hexes)
+            chk.toggled.connect(
+                lambda checked, hx=grp.color_hex: self._on_color_toggled(hx, checked)
+            )
+
+            swatch = QLabel()
+            swatch.setFixedSize(14, 14)
+            swatch.setStyleSheet(
+                f"background-color: {grp.color_hex}; border: 1px solid #64748b; border-radius: 3px;"
+            )
+
+            tag = (
+                tr(self._lang, "white_tag")
+                if grp.is_white
+                else (
+                    f"{grp.color_hex.upper()} · {tr(self._lang, 'semi_tag')}"
+                    if grp.has_semi_transparent
+                    else f"{grp.color_hex.upper()} ({grp.area_pct:.1f}%)"
+                )
+            )
+            lbl_name = QLabel(tag)
+            lbl_cnt = QLabel(str(grp.count))
+            lbl_cnt.setObjectName("mutedLabel")
+            lbl_cnt.setStyleSheet("font-family: Consolas, monospace;")
+
+            rl.addWidget(chk)
+            rl.addWidget(swatch)
+            rl.addWidget(lbl_name, 1)
+            rl.addWidget(lbl_cnt)
+            self.color_list_container.addWidget(row)
+
+    def _on_color_toggled(self, color_hex: str, checked: bool) -> None:
+        if self._syncing or self._page is None:
+            return
+        if checked:
+            self._page.hatch.kept_color_hexes.discard(color_hex)
+        else:
+            self._page.hatch.kept_color_hexes.add(color_hex)
+        self.hatch_changed.emit()
+
+    def _on_reset_colors(self) -> None:
+        if self._page is None:
+            return
+        self._page.hatch.min_area_mm2 = 2.5
+        self._page.hatch.kept_color_hexes = {
+            g.color_hex for g in self._page.color_groups if g.is_white
+        }
+        self.bind_page(self._page)
+        self.hatch_changed.emit()
+
+    def _update_guard_hint(self) -> None:
+        val = self.slider_min_area.value() * 0.5
+        self.lbl_guard_val.setText(f"{val:.1f} mm²")
+        if val <= 0.5:
+            self.lbl_guard_hint.setText(tr(self._lang, "guard_warn"))
+            self.lbl_guard_hint.setStyleSheet("color: #f43f5e; font-size: 11px;")
+        else:
+            self.lbl_guard_hint.setText(tr(self._lang, "guard_protected"))
+            self.lbl_guard_hint.setStyleSheet("color: #22c55e; font-size: 11px;")
+
+    def _on_hatch_ui_changed(self) -> None:
+        self._update_guard_hint()
+        if self._syncing or self._page is None:
+            return
+        h = self._page.hatch
+        h.enabled = self.chk_enable_hatch.isChecked()
+        h.min_area_mm2 = self.slider_min_area.value() * 0.5
+        h.keep_outlines = self.chk_keep_outlines.isChecked()
+        h.remove_shading = self.chk_remove_shading.isChecked()
+        h.remove_semi_transparent = self.chk_remove_semi.isChecked()
+        h.remove_raster_images = self.chk_remove_raster.isChecked()
+        self.hatch_changed.emit()
+
+    def _sync_unit_buttons(self, unit: str) -> None:
+        self.btn_unit_mm.setProperty("active", unit == "mm")
+        self.btn_unit_m.setProperty("active", unit == "m")
+        for b in (self.btn_unit_mm, self.btn_unit_m):
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _set_unit(self, unit: str) -> None:
+        self._sync_unit_buttons(unit)
+        if self._page is not None:
+            self._page.scale.unit = unit
+            self.scale_changed.emit()
+
+    def _on_preset_changed(self) -> None:
+        if self._syncing or self._page is None:
+            return
+        val = self.combo_scale.currentData()
+        if val is not None:
+            self._syncing = True
+            self.spin_scale.setValue(float(val))
+            self._syncing = False
+            self._page.scale.scale_denominator = float(val)
+            self._page.scale.calibrated_by_2pt = False
+            self.scale_changed.emit()
+
+    def _on_spin_scale_changed(self, value: float) -> None:
+        if self._syncing or self._page is None:
+            return
+        self._page.scale.scale_denominator = float(value)
+        idx = self.combo_scale.findData(float(value))
+        self._syncing = True
+        self.combo_scale.setCurrentIndex(idx if idx >= 0 else self.combo_scale.count() - 1)
+        self._syncing = False
+        self.scale_changed.emit()
+
+    def _choose_output_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, tr(self._lang, "output_folder"))
+        if chosen:
+            self._output_dir = chosen
+            self._update_out_dir_label()
+
+    def _update_out_dir_label(self) -> None:
+        if self._output_dir:
+            self.lbl_out_dir.setText(Path(self._output_dir).name)
+            self.lbl_out_dir.setToolTip(self._output_dir)
+        else:
+            self.lbl_out_dir.setText(tr(self._lang, "same_as_input"))
+            self.lbl_out_dir.setToolTip("")
