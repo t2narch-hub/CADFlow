@@ -1,6 +1,8 @@
-"""Antigravity Studio modern Dark & Light QSS stylesheets for PySide6."""
+"""Antigravity Studio modern Dark & Light QSS stylesheets + Fusion QPalette for PySide6."""
 
 from __future__ import annotations
+
+from PySide6.QtGui import QColor, QPalette
 
 DARK_PALETTE = {
     "bg": "#0d1017",
@@ -8,7 +10,7 @@ DARK_PALETTE = {
     "content": "#0a0d14",
     "card": "#161c2a",
     "secondary": "#1e2638",
-    "border": "#263047",
+    "border": "#2a354d",
     "fg": "#eef2ff",
     "muted": "#8b98b8",
     "primary": "#6366f1",
@@ -37,10 +39,31 @@ LIGHT_PALETTE = {
 }
 
 
+def build_palette(dark: bool = True) -> QPalette:
+    """Build explicit Qt Fusion QPalette so native Windows 11 white never leaks into Dark Mode."""
+    p = DARK_PALETTE if dark else LIGHT_PALETTE
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window, QColor(p["bg"]))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor(p["fg"]))
+    pal.setColor(QPalette.ColorRole.Base, QColor(p["card"]))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor(p["secondary"]))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(p["card"]))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor(p["fg"]))
+    pal.setColor(QPalette.ColorRole.Text, QColor(p["fg"]))
+    pal.setColor(QPalette.ColorRole.Button, QColor(p["card"]))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor(p["fg"]))
+    pal.setColor(QPalette.ColorRole.BrightText, QColor(p["primary_fg"]))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor(p["primary"]))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor(p["primary_fg"]))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(p["muted"]))
+    pal.setColor(QPalette.ColorRole.Mid, QColor(p["border"]))
+    return pal
+
+
 def build_stylesheet(dark: bool = True) -> str:
     p = DARK_PALETTE if dark else LIGHT_PALETTE
     return f"""
-    QMainWindow, QDialog {{
+    QMainWindow, QDialog, QMessageBox {{
         background-color: {p['bg']};
         color: {p['fg']};
         font-family: "Segoe UI", "Inter", -apple-system, sans-serif;
@@ -85,6 +108,17 @@ def build_stylesheet(dark: bool = True) -> str:
         border: 1px solid {p['border']};
         border-radius: 16px;
     }}
+    /* Critical fix for Windows 11 white QScrollArea viewport in Dark Mode */
+    QScrollArea, QScrollArea > QWidget > QWidget, QWidget#scrollBody, QFrame#inspectorFooter {{
+        background-color: {p['sidebar']};
+        border: none;
+    }}
+    QWidget#colorRowWidget {{
+        background-color: transparent;
+    }}
+    QLabel {{
+        background-color: transparent;
+    }}
     QLabel#sectionTitle {{
         font-size: 11px;
         font-weight: 700;
@@ -120,7 +154,8 @@ def build_stylesheet(dark: bool = True) -> str:
     }}
     QPushButton:disabled {{
         color: {p['muted']};
-        opacity: 0.5;
+        background-color: {p['bg']};
+        border-color: {p['border']};
     }}
     QPushButton#primaryBtn {{
         background-color: {p['primary']};
@@ -170,6 +205,22 @@ def build_stylesheet(dark: bool = True) -> str:
         background-color: {p['secondary']};
         color: {p['fg']};
     }}
+    QPushButton#addTabBtn {{
+        background-color: {p['card']};
+        border: 1px solid {p['border']};
+        border-radius: 6px;
+        color: {p['fg']};
+        font-size: 14px;
+        font-weight: 700;
+        padding: 0px;
+    }}
+    QPushButton#addTabBtn:hover {{
+        background-color: {p['secondary']};
+        border-color: {p['primary']};
+    }}
+    QTabBar {{
+        background-color: {p['sidebar']};
+    }}
     QTabBar::tab {{
         background-color: {p['sidebar']};
         color: {p['muted']};
@@ -177,7 +228,7 @@ def build_stylesheet(dark: bool = True) -> str:
         border-top: 2px solid transparent;
         padding: 7px 12px;
         min-width: 110px;
-        max-width: 220px;
+        max-width: 230px;
     }}
     QTabBar::tab:hover {{
         background-color: {p['card']};
@@ -200,6 +251,10 @@ def build_stylesheet(dark: bool = True) -> str:
     QComboBox:focus, QDoubleSpinBox:focus, QLineEdit:focus {{
         border-color: {p['primary']};
     }}
+    QComboBox::drop-down {{
+        border: none;
+        width: 20px;
+    }}
     QComboBox QAbstractItemView {{
         background-color: {p['card']};
         color: {p['fg']};
@@ -207,9 +262,47 @@ def build_stylesheet(dark: bool = True) -> str:
         selection-background-color: {p['primary']};
         selection-color: {p['primary_fg']};
     }}
+    QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+        background-color: {p['secondary']};
+        border-left: 1px solid {p['border']};
+        width: 16px;
+    }}
+    QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+        background-color: {p['primary']};
+    }}
     QCheckBox {{
-        spacing: 7px;
+        spacing: 8px;
         color: {p['fg']};
+        background-color: transparent;
+    }}
+    QCheckBox::indicator {{
+        width: 16px;
+        height: 16px;
+        border-radius: 4px;
+        border: 1.5px solid {p['muted']};
+        background-color: {p['bg']};
+    }}
+    QCheckBox::indicator:hover {{
+        border-color: {p['primary']};
+    }}
+    QCheckBox::indicator:checked {{
+        background-color: {p['primary']};
+        border-color: {p['primary']};
+    }}
+    QMenu {{
+        background-color: {p['card']};
+        color: {p['fg']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
+        padding: 4px;
+    }}
+    QMenu::item {{
+        padding: 6px 14px;
+        border-radius: 5px;
+    }}
+    QMenu::item:selected {{
+        background-color: {p['primary']};
+        color: {p['primary_fg']};
     }}
     QSlider::groove:horizontal {{
         height: 4px;
@@ -239,10 +332,6 @@ def build_stylesheet(dark: bool = True) -> str:
         background-color: {p['primary']};
         border-radius: 4px;
     }}
-    QScrollArea {{
-        border: none;
-        background-color: transparent;
-    }}
     QScrollBar:vertical {{
         background: transparent;
         width: 7px;
@@ -265,7 +354,8 @@ def build_stylesheet(dark: bool = True) -> str:
         border-radius: 3px;
     }}
     QTreeWidget {{
-        background-color: transparent;
+        background-color: {p['sidebar']};
+        color: {p['fg']};
         border: none;
         outline: none;
     }}
@@ -280,5 +370,12 @@ def build_stylesheet(dark: bool = True) -> str:
         background-color: {p['card']};
         border: 1px solid {p['primary']};
         color: {p['fg']};
+    }}
+    QToolTip {{
+        background-color: {p['card']};
+        color: {p['fg']};
+        border: 1px solid {p['border']};
+        padding: 4px 8px;
+        border-radius: 6px;
     }}
     """

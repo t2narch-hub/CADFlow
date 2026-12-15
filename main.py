@@ -16,6 +16,8 @@ def main() -> int:
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
+    # Use Fusion style so Dark/Light palettes and QSS render consistently on Windows 10/11
+    app.setStyle("Fusion")
     app.setApplicationName("CADFlow")
     app.setOrganizationName("CADFlowAEC")
 

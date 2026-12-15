@@ -1,4 +1,5 @@
-"""Offscreen PySide6 UI smoke tests covering multi-tab workspace, preview modes, and i18n."""
+"""Offscreen PySide6 UI smoke tests covering multi-tab workspace, middle-click pan,
+300 DPI default preview, Dark/Light Fusion palette, and export destination controls."""
 
 from __future__ import annotations
 
@@ -8,6 +9,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 from app.ui.main_window import MainWindow
@@ -19,6 +22,7 @@ def qapp():
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
+    app.setStyle("Fusion")
     return app
 
 
@@ -32,11 +36,50 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     assert len(win._pages) == 3
     assert win.tab_bar.count() == 3
 
+    # Default preview DPI must be 300 DPI
+    assert win.canvas.get_preview_dpi() == 300
+    assert win.combo_dpi.currentData() == 300
+
     # Test switching view modes (Original / Highlight / Cleaned)
     win._set_view_mode("original")
     win._set_view_mode("highlight")
     win._set_view_mode("cleaned")
     qapp.processEvents()
+
+    # Test middle-mouse-button pan (including while Pick 2 Points is active!)
+    win.canvas.start_pick_mode()
+    cam_before = win.canvas.get_camera_state()
+    ev_press = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        QPointF(100, 100),
+        QPointF(100, 100),
+        Qt.MouseButton.MiddleButton,
+        Qt.MouseButton.MiddleButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    ev_move = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(160, 145),
+        QPointF(160, 145),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.MiddleButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    ev_rel = QMouseEvent(
+        QEvent.Type.MouseButtonRelease,
+        QPointF(160, 145),
+        QPointF(160, 145),
+        Qt.MouseButton.MiddleButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    win.canvas.mousePressEvent(ev_press)
+    win.canvas.mouseMoveEvent(ev_move)
+    win.canvas.mouseReleaseEvent(ev_rel)
+    cam_after = win.canvas.get_camera_state()
+    assert abs((cam_after.pan_x - cam_before.pan_x) - 60.0) < 1e-3
+    assert abs((cam_after.pan_y - cam_before.pan_y) - 45.0) < 1e-3
+    win.canvas.cancel_pick_mode()
 
     # Zoom Tab 1, switch to Tab 2, switch back -> Tab 1 camera preserved!
     win.canvas.zoom_by(1.5)
@@ -52,11 +95,20 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     qapp.processEvents()
     assert abs(win.canvas.get_camera_state().zoom - z_tab1) < 1e-4
 
+    # Verify export destination folder controls
+    out_dir = tmp_path / "custom_export"
+    out_dir.mkdir()
+    win.inspector.set_output_dir(str(out_dir))
+    assert win.inspector.get_output_dir() == str(out_dir)
+    assert win.inspector.get_export_options().output_dir == str(out_dir)
+
     # Test EN <-> VI language toggle & Dark <-> Light theme toggle
     win._toggle_lang()
     assert win._lang == "vi"
     win._toggle_theme()
     assert win._dark_theme is False
+    win._toggle_theme()
+    assert win._dark_theme is True
 
     # Close a tab cleanly
     win._on_tab_close_requested(2)

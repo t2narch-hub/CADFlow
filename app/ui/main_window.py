@@ -5,10 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -28,7 +29,7 @@ from app.i18n import tr
 from app.models import ExportOptions, ExportPageReport, PageConfig
 from app.ui.panels import FilesPagesPanel, InspectorPanel, PickScaleDialog
 from app.ui.pdf_canvas import CameraState, PdfPreviewCanvas
-from app.ui.theme import build_stylesheet
+from app.ui.theme import build_palette, build_stylesheet
 
 
 class _ExportWorker(QThread):
@@ -172,8 +173,8 @@ class MainWindow(QMainWindow):
         tl.addWidget(self.tab_bar, 1)
 
         self.btn_add_tab = QPushButton("+")
-        self.btn_add_tab.setObjectName("ghostBtn")
-        self.btn_add_tab.setFixedSize(28, 28)
+        self.btn_add_tab.setObjectName("addTabBtn")
+        self.btn_add_tab.setFixedSize(26, 26)
         self.btn_add_tab.clicked.connect(self._show_add_tab_menu)
         tl.addWidget(self.btn_add_tab)
 
@@ -204,7 +205,7 @@ class MainWindow(QMainWindow):
         self.canvas.pick_step_changed.connect(self._on_pick_step_changed)
         center_layout.addWidget(self.canvas, 1)
 
-        # Bottom Canvas HUD Strip (Zoom / Fit / Sheet Info)
+        # Bottom Canvas HUD Strip (Sheet Info / Preview DPI / Zoom / Fit)
         hud_bar = QFrame()
         hud_bar.setObjectName("statusBarFrame")
         hud_bar.setFixedHeight(36)
@@ -216,6 +217,15 @@ class MainWindow(QMainWindow):
         self.lbl_sheet_info.setStyleSheet("font-family: Consolas, monospace;")
         hudl.addWidget(self.lbl_sheet_info)
         hudl.addStretch()
+
+        self.combo_dpi = QComboBox()
+        self.combo_dpi.setFixedHeight(26)
+        self.combo_dpi.setFixedWidth(92)
+        for dpi in (150, 300, 450):
+            self.combo_dpi.addItem(f"{dpi} DPI", dpi)
+        self.combo_dpi.setCurrentIndex(1)  # Default 300 DPI
+        self.combo_dpi.currentIndexChanged.connect(self._on_dpi_changed)
+        hudl.addWidget(self.combo_dpi)
 
         btn_zout = QPushButton("−")
         btn_zout.setFixedSize(26, 26)
@@ -275,9 +285,19 @@ class MainWindow(QMainWindow):
     def _apply_theme(self) -> None:
         app = QApplication.instance()
         if app is not None:
+            app.setPalette(build_palette(self._dark_theme))
             app.setStyleSheet(build_stylesheet(self._dark_theme))
         self.canvas.set_dark_theme(self._dark_theme)
         self.btn_theme.setText("Dark" if self._dark_theme else "Light")
+
+    def _on_dpi_changed(self) -> None:
+        dpi = self.combo_dpi.currentData()
+        if dpi is not None:
+            self.canvas.set_preview_dpi(int(dpi))
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self.canvas.close_caches()
+        super().closeEvent(event)
 
     def _toggle_theme(self) -> None:
         self._dark_theme = not self._dark_theme
@@ -632,6 +652,19 @@ class MainWindow(QMainWindow):
         if not options.export_clean_pdf and not options.export_dxf:
             return
 
+        # Prompt user to choose/confirm export destination folder if enabled
+        if self.inspector.should_ask_export_dir():
+            start_dir = options.output_dir or str(Path(selected[0].pdf_path).parent)
+            chosen = QFileDialog.getExistingDirectory(
+                self, tr(self._lang, "choose_export_title"), start_dir
+            )
+            if not chosen:
+                return
+            self.inspector.set_output_dir(chosen)
+            options.output_dir = chosen
+
+        self._last_export_dir = options.output_dir or str(Path(selected[0].pdf_path).parent)
+
         self.inspector.btn_export.setEnabled(False)
         self.inspector.progress_bar.setVisible(True)
         self.inspector.progress_bar.setRange(0, max(len(selected), 1))
@@ -656,6 +689,7 @@ class MainWindow(QMainWindow):
         self._update_export_count()
 
         lines: List[str] = []
+        open_dir: Optional[str] = getattr(self, "_last_export_dir", None)
         for rep in reports:
             name = Path(rep.source_pdf).name
             if rep.error:
@@ -664,11 +698,23 @@ class MainWindow(QMainWindow):
             lines.append(f"✓ {name} ({rep.hatches_removed} solid hatches removed)")
             if rep.clean_pdf_path:
                 lines.append(f"   PDF: {rep.clean_pdf_path}")
+                open_dir = open_dir or str(Path(rep.clean_pdf_path).parent)
             for dxf in rep.dxf_paths:
                 lines.append(f"   DXF: {dxf}")
+                open_dir = open_dir or str(Path(dxf).parent)
             for warn in rep.warnings:
                 lines.append(f"   ⚠ {warn}")
 
-        QMessageBox.information(
-            self, tr(self._lang, "export_done_title"), "\n".join(lines)
-        )
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(tr(self._lang, "export_done_title"))
+        box.setText("\n".join(lines))
+        btn_open = None
+        if open_dir and Path(open_dir).is_dir():
+            btn_open = box.addButton(
+                tr(self._lang, "open_output_folder"), QMessageBox.ButtonRole.ActionRole
+            )
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if btn_open is not None and box.clickedButton() == btn_open and open_dir:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(open_dir))

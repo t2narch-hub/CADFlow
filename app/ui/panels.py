@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -281,7 +282,9 @@ class InspectorPanel(QFrame):
         self._lang = "en"
         self._page: Optional[PageConfig] = None
         self._syncing = False
-        self._output_dir: Optional[str] = None
+        self._settings = QSettings("CADFlowAEC", "CADFlow")
+        saved_dir = self._settings.value("export/output_dir", "", type=str)
+        self._output_dir: Optional[str] = saved_dir if (saved_dir and Path(saved_dir).is_dir()) else None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -290,6 +293,7 @@ class InspectorPanel(QFrame):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll_body = QWidget()
+        scroll_body.setObjectName("scrollBody")
         body_layout = QVBoxLayout(scroll_body)
         body_layout.setContentsMargins(10, 10, 10, 10)
         body_layout.setSpacing(10)
@@ -505,15 +509,29 @@ class InspectorPanel(QFrame):
         dxf_grid.addLayout(mc)
         c3.addLayout(dxf_grid)
 
+        # Prominent Export Location Picker
+        self.lbl_out_title = QLabel()
+        self.lbl_out_title.setObjectName("mutedLabel")
+        c3.addWidget(self.lbl_out_title)
+
         out_row = QHBoxLayout()
-        self.lbl_out_dir = QLabel()
-        self.lbl_out_dir.setObjectName("mutedLabel")
-        self.lbl_out_dir.setWordWrap(False)
+        out_row.setSpacing(6)
+        self.edit_out_dir = QLineEdit()
+        self.edit_out_dir.setReadOnly(True)
         self.btn_browse_out = QPushButton()
         self.btn_browse_out.clicked.connect(self._choose_output_dir)
-        out_row.addWidget(self.lbl_out_dir, 1)
+        out_row.addWidget(self.edit_out_dir, 1)
         out_row.addWidget(self.btn_browse_out)
         c3.addLayout(out_row)
+
+        self.chk_ask_export_dir = QCheckBox()
+        self.chk_ask_export_dir.setChecked(
+            self._settings.value("export/ask_on_export", True, type=bool)
+        )
+        self.chk_ask_export_dir.toggled.connect(
+            lambda v: self._settings.setValue("export/ask_on_export", bool(v))
+        )
+        c3.addWidget(self.chk_ask_export_dir)
 
         body_layout.addWidget(card3)
         body_layout.addStretch()
@@ -523,6 +541,7 @@ class InspectorPanel(QFrame):
 
         # Sticky bottom Export CTA
         footer = QFrame()
+        footer.setObjectName("inspectorFooter")
         fl = QVBoxLayout(footer)
         fl.setContentsMargins(10, 8, 10, 10)
         fl.setSpacing(6)
@@ -567,11 +586,24 @@ class InspectorPanel(QFrame):
         self.combo_layers.setItemText(2, tr(lang, "layer_single"))
         self.combo_multi.setItemText(0, tr(lang, "multi_split"))
         self.combo_multi.setItemText(1, tr(lang, "multi_combined"))
+        self.lbl_out_title.setText(tr(lang, "output_folder"))
         self.btn_browse_out.setText(tr(lang, "choose_folder"))
+        self.chk_ask_export_dir.setText(tr(lang, "ask_export_dir"))
         self._update_out_dir_label()
         self._update_guard_hint()
         if self._page is not None:
             self._rebuild_color_checklist(self._page)
+
+    def should_ask_export_dir(self) -> bool:
+        return self.chk_ask_export_dir.isChecked()
+
+    def get_output_dir(self) -> Optional[str]:
+        return self._output_dir
+
+    def set_output_dir(self, folder: Optional[str]) -> None:
+        self._output_dir = folder if folder else None
+        self._settings.setValue("export/output_dir", self._output_dir or "")
+        self._update_out_dir_label()
 
     def set_export_count(self, selected_pages_count: int) -> None:
         if selected_pages_count > 0:
@@ -642,6 +674,7 @@ class InspectorPanel(QFrame):
 
         for grp in page.color_groups[:14]:
             row = QWidget()
+            row.setObjectName("colorRowWidget")
             rl = QHBoxLayout(row)
             rl.setContentsMargins(4, 2, 4, 2)
             rl.setSpacing(6)
@@ -756,15 +789,20 @@ class InspectorPanel(QFrame):
         self.scale_changed.emit()
 
     def _choose_output_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, tr(self._lang, "output_folder"))
+        start = self._output_dir or (
+            str(Path(self._page.pdf_path).parent) if self._page else ""
+        )
+        chosen = QFileDialog.getExistingDirectory(
+            self, tr(self._lang, "choose_export_title"), start
+        )
         if chosen:
-            self._output_dir = chosen
-            self._update_out_dir_label()
+            self.set_output_dir(chosen)
 
     def _update_out_dir_label(self) -> None:
+        self.edit_out_dir.setPlaceholderText(tr(self._lang, "same_as_input"))
         if self._output_dir:
-            self.lbl_out_dir.setText(Path(self._output_dir).name)
-            self.lbl_out_dir.setToolTip(self._output_dir)
+            self.edit_out_dir.setText(self._output_dir)
+            self.edit_out_dir.setToolTip(self._output_dir)
         else:
-            self.lbl_out_dir.setText(tr(self._lang, "same_as_input"))
-            self.lbl_out_dir.setToolTip("")
+            self.edit_out_dir.setText("")
+            self.edit_out_dir.setToolTip(tr(self._lang, "same_as_input"))
