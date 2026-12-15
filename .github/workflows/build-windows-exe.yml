@@ -35,9 +35,9 @@ jobs:
           PYTHONPATH: .
         run: pytest -v
 
-      - name: Build standalone CADFlow.exe
+      - name: Build single-file CADFlow.exe in project root
         run: |
-          pyinstaller --noconfirm --clean --windowed --onedir --name "CADFlow" `
+          pyinstaller --noconfirm --clean --windowed --onefile --distpath "." --name "CADFlow" `
             --collect-submodules "pikepdf" `
             --collect-data "pikepdf" `
             --collect-submodules "ezdxf" `
@@ -46,16 +46,11 @@ jobs:
             --hidden-import "fitz" `
             main.py
 
-      - name: Package CADFlow-Windows.zip
-        shell: pwsh
-        run: |
-          Compress-Archive -Path "dist\CADFlow\*" -DestinationPath "CADFlow-Windows.zip" -Force
-
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CADFlow-Windows
-          path: CADFlow-Windows.zip
+          name: CADFlow-Windows-EXE
+          path: CADFlow.exe
           retention-days: 30
 
       - name: Publish / Update Latest Windows Release
@@ -65,11 +60,11 @@ jobs:
         run: |
           $tag = "latest"
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          $notes = "Automated Windows x64 build from commit ``$shortSha``. Download **CADFlow-Windows.zip**, extract, and run **CADFlow.exe** (no Python or AutoCAD required)."
+          $notes = "Automated single-file Windows x64 build from commit ``$shortSha``. Download **CADFlow.exe** directly and double-click to run (no dist folder, no Python or AutoCAD required)."
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "CADFlow-Windows.zip" --clobber
+            gh release upload $tag "CADFlow.exe" --clobber
             gh release edit $tag --notes $notes --target main
           } else {
-            gh release create $tag "CADFlow-Windows.zip" --title "CADFlow Latest (Windows .exe)" --notes $notes --target main
+            gh release create $tag "CADFlow.exe" --title "CADFlow Latest (Windows .exe)" --notes $notes --target main
           }
