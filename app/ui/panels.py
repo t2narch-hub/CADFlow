@@ -357,7 +357,7 @@ class InspectorPanel(QFrame):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("rightInspector")
-        self.setFixedWidth(316)
+        self.setFixedWidth(332)
 
         self._lang = "en"
         self._page: Optional[PageConfig] = None
@@ -370,10 +370,14 @@ class InspectorPanel(QFrame):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll = self.scroll
         scroll_body = QWidget()
         scroll_body.setObjectName("scrollBody")
+        scroll_body.setMinimumWidth(0)
         body_layout = QVBoxLayout(scroll_body)
         body_layout.setContentsMargins(10, 10, 10, 10)
         body_layout.setSpacing(10)
@@ -600,6 +604,10 @@ class InspectorPanel(QFrame):
         self.lbl_dxf_layers = QLabel()
         self.lbl_dxf_layers.setObjectName("mutedLabel")
         self.combo_layers = QComboBox()
+        self.combo_layers.setMinimumWidth(0)
+        self.combo_layers.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
         self.combo_layers.addItem("Auto (PDF OCG)", "ocg")
         self.combo_layers.addItem("Group by Color", "color")
         self.combo_layers.addItem("Single Layer", "single")
@@ -610,13 +618,17 @@ class InspectorPanel(QFrame):
         self.lbl_multi_dxf = QLabel()
         self.lbl_multi_dxf.setObjectName("mutedLabel")
         self.combo_multi = QComboBox()
+        self.combo_multi.setMinimumWidth(0)
+        self.combo_multi.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
         self.combo_multi.addItem("1 DXF / page", "split")
         self.combo_multi.addItem("Combined 1 DXF", "combined")
         mc.addWidget(self.lbl_multi_dxf)
         mc.addWidget(self.combo_multi)
 
-        dxf_grid.addLayout(lc)
-        dxf_grid.addLayout(mc)
+        dxf_grid.addLayout(lc, 1)
+        dxf_grid.addLayout(mc, 1)
         c3.addLayout(dxf_grid)
 
         # Prominent Export Location Picker
@@ -627,6 +639,7 @@ class InspectorPanel(QFrame):
         out_row = QHBoxLayout()
         out_row.setSpacing(6)
         self.edit_out_dir = QLineEdit()
+        self.edit_out_dir.setMinimumWidth(0)
         self.edit_out_dir.setReadOnly(True)
         self.btn_browse_out = QPushButton()
         self.btn_browse_out.clicked.connect(self._choose_output_dir)

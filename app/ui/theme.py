@@ -135,9 +135,14 @@ def build_stylesheet(dark: bool = False) -> str:
         border: 1px solid {p['border']};
         border-radius: 8px;
     }}
-    QScrollArea, QScrollArea > QWidget > QWidget, QWidget#scrollBody, QFrame#inspectorFooter {{
+    QScrollArea, QScrollArea > QWidget > QWidget, QWidget#scrollBody {{
         background-color: {p['sidebar']};
         border: none;
+    }}
+    QFrame#inspectorFooter {{
+        background-color: {p['sidebar']};
+        border: none;
+        border-top: 1px solid {p['border']};
     }}
     QWidget#colorRowWidget {{
         background-color: transparent;
@@ -298,6 +303,8 @@ def build_stylesheet(dark: bool = False) -> str:
     /* Modern Rounded Tabs with Spacious, Interactive Close Button */
     QTabBar {{
         background-color: {p['sidebar']};
+        qproperty-drawBase: 0;
+        border: none;
     }}
     QTabBar::tab {{
         background-color: transparent;
@@ -552,10 +559,15 @@ def build_stylesheet(dark: bool = False) -> str:
     QScrollBar:horizontal {{
         background: transparent;
         height: 7px;
+        margin: 0px;
     }}
     QScrollBar::handle:horizontal {{
         background: {p['border']};
         border-radius: 3px;
+        min-width: 24px;
+    }}
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+        width: 0px;
     }}
     /* Clean Single-Pill Sidebar Tree (eliminates blue branch gutter artifact!) */
     QTreeWidget {{

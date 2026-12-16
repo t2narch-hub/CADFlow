@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTabBar,
     QVBoxLayout,
@@ -129,6 +130,7 @@ class MainWindow(QMainWindow):
     def __init__(self, initial_pdfs: Optional[List[str]] = None) -> None:
         super().__init__()
         self.setAcceptDrops(True)
+        self.setMinimumSize(1024, 620)
         self.resize(1380, 840)
 
         self._lang: str = "en"
@@ -291,6 +293,7 @@ class MainWindow(QMainWindow):
         tl.setSpacing(4)
 
         self.tab_bar = QTabBar()
+        self.tab_bar.setDrawBase(False)  # Eliminates broken double line under tabs & + button
         self.tab_bar.setTabsClosable(False)  # Custom spacious hover-glow close button per tab
         self.tab_bar.setMovable(True)
         self.tab_bar.setExpanding(False)
@@ -313,15 +316,22 @@ class MainWindow(QMainWindow):
         self.banner_frame.setObjectName("topHeader")
         bl = QHBoxLayout(self.banner_frame)
         bl.setContentsMargins(12, 5, 12, 5)
+        bl.setSpacing(8)
         self.lbl_banner = QLabel()
+        self.lbl_banner.setMinimumWidth(60)
+        self.lbl_banner.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         self.btn_banner_cancel = QPushButton()
         self.btn_banner_cancel.setVisible(False)
         self.btn_banner_cancel.clicked.connect(self._cancel_pick_mode)
         self.lbl_hatch_badge = QLabel()
         self.lbl_hatch_badge.setObjectName("mutedLabel")
-        bl.addWidget(self.lbl_banner)
+        self.lbl_hatch_badge.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
+        )
+        bl.addWidget(self.lbl_banner, 1)
         bl.addWidget(self.btn_banner_cancel)
-        bl.addStretch()
         bl.addWidget(self.lbl_hatch_badge)
         center_layout.addWidget(self.banner_frame)
 

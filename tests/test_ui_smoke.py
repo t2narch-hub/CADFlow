@@ -203,9 +203,14 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     assert win.left_panel.btn_all.text() == "Select All"
     assert win.left_panel.btn_none.text() == "Unselect All"
 
-    # Verify custom spacious tab close button exists on each tab
+    # Verify custom spacious tab close button & clean non-fullscreen layout
     from PySide6.QtWidgets import QTabBar
     assert win.tab_bar.tabButton(0, QTabBar.ButtonPosition.RightSide) is not None
+    assert win.tab_bar.drawBase() is False
+    win.resize(1080, 660)
+    qapp.processEvents()
+    assert win.inspector.scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    assert win.inspector.scroll.horizontalScrollBar().isVisible() is False
 
     # Test EN <-> VI language toggle & Light <-> Dark Grey theme toggle
     win._toggle_lang()
