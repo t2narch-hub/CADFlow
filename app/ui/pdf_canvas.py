@@ -323,11 +323,12 @@ class PdfPreviewCanvas(QWidget):
         self._loupe_timer.setInterval(55)
         self._loupe_timer.timeout.connect(self._render_hq_loupe)
 
-        # Pick 2 Points state
+        # Pick 2 Points state (with AutoCAD-style Shift Ortho H/V lock)
         self._pick_active: bool = False
         self._pick_pts: List[Point2D] = []
         self._hover_pt: Optional[Point2D] = None
         self._snapped_pt: Optional[Point2D] = None
+        self._ortho_lock: bool = False
 
     def is_pick_active(self) -> bool:
         return self._pick_active
@@ -830,6 +831,7 @@ class PdfPreviewCanvas(QWidget):
         self._pick_active = True
         self._pick_pts = []
         self._snapped_pt = None
+        self._ortho_lock = False
         self._loupe_hq_image = None
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setFocus()
@@ -843,12 +845,29 @@ class PdfPreviewCanvas(QWidget):
         self._pick_active = False
         self._pick_pts = []
         self._snapped_pt = None
+        self._ortho_lock = False
         self._loupe_hq_image = None
         self._loupe_timer.stop()
         self.unsetCursor()
         if emit:
             self.pick_step_changed.emit(0)
         self.update()
+
+    def _resolve_active_pick_point(self) -> Tuple[Optional[Point2D], Optional[str]]:
+        """Return (active_world_pt, ortho_axis) where ortho_axis is 'H', 'V', or None.
+
+        When holding Shift after picking Point 1, projects Point 2 (preserving Osnap coordinate
+        on the free axis) onto the exact horizontal or vertical line through Point 1.
+        """
+        base_pt = self._snapped_pt or self._hover_pt
+        if base_pt is None:
+            return None, None
+        if self._pick_active and len(self._pick_pts) == 1 and self._ortho_lock:
+            p1 = self._pick_pts[0]
+            if abs(base_pt[0] - p1[0]) >= abs(base_pt[1] - p1[1]):
+                return (base_pt[0], p1[1]), "H"
+            return (p1[0], base_pt[1]), "V"
+        return base_pt, None
 
     def fit_to_view(self) -> None:
         if self._page is None:
@@ -1064,7 +1083,7 @@ class PdfPreviewCanvas(QWidget):
     def _render_hq_loupe(self) -> None:
         if not self._pick_active or self._page is None or self._is_panning or self.is_preview_busy():
             return
-        pt = self._snapped_pt or self._hover_pt
+        pt, _ = self._resolve_active_pick_point()
         if pt is None:
             return
         size = 148
@@ -1178,24 +1197,55 @@ class PdfPreviewCanvas(QWidget):
                     continue
                 painter.drawRect(QRectF(sx0, sy0, max(sx1 - sx0, 2.0), max(sy1 - sy0, 2.0)))
 
-        # Pick 2 Points overlay + Osnap + 60fps Loupe
+        # Pick 2 Points overlay + Osnap + Shift Ortho Lock + 60fps Loupe
         accent = QColor("#3b84d4" if self._dark_theme else "#2f75c3")
+        ortho_color = QColor("#22c55e")
         if self._pick_active:
-            active_pt = self._snapped_pt or self._hover_pt
+            active_pt, ortho_axis = self._resolve_active_pick_point()
             if self._pick_pts and active_pt is not None:
                 p1x, p1y = self._world_to_screen(*self._pick_pts[0])
                 p2x, p2y = self._world_to_screen(*active_pt)
-                pen = QPen(accent, 2.0, Qt.PenStyle.DashLine)
+
+                # Full-canvas Ortho axis guide when Shift is held
+                if ortho_axis is not None:
+                    guide_pen = QPen(QColor(34, 197, 94, 125), 1.1, Qt.PenStyle.DotLine)
+                    painter.setPen(guide_pen)
+                    if ortho_axis == "H":
+                        painter.drawLine(QPointF(0, p1y), QPointF(self.width(), p1y))
+                    else:
+                        painter.drawLine(QPointF(p1x, 0), QPointF(p1x, self.height()))
+
+                line_color = ortho_color if ortho_axis is not None else accent
+                line_style = Qt.PenStyle.SolidLine if ortho_axis is not None else Qt.PenStyle.DashLine
+                pen = QPen(line_color, 2.2 if ortho_axis is not None else 2.0, line_style)
                 painter.setPen(pen)
                 painter.drawLine(QPointF(p1x, p1y), QPointF(p2x, p2y))
 
-                painter.setBrush(QBrush(accent))
+                # Compact ORTHO H / ORTHO V pill near line midpoint
+                if ortho_axis is not None and math.hypot(p2x - p1x, p2y - p1y) >= 24.0:
+                    mx = 0.5 * (p1x + p2x)
+                    my = 0.5 * (p1y + p2y)
+                    tag = "ORTHO · H" if ortho_axis == "H" else "ORTHO · V"
+                    bx = mx - 34 if ortho_axis == "H" else mx + 10
+                    by = my - 24 if ortho_axis == "H" else my - 10
+                    pill_rect = QRectF(bx, by, 68, 18)
+                    painter.setBrush(QBrush(QColor(22, 34, 28, 232)))
+                    painter.setPen(QPen(ortho_color, 1.1))
+                    painter.drawRoundedRect(pill_rect, 6, 6)
+                    painter.setPen(QColor("#4ade80"))
+                    pill_font = QFont("Consolas", 8)
+                    pill_font.setBold(True)
+                    painter.setFont(pill_font)
+                    painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, tag)
+
+                painter.setBrush(QBrush(line_color))
                 painter.setPen(QPen(Qt.GlobalColor.white, 1.5))
                 painter.drawEllipse(QPointF(p1x, p1y), 5.0, 5.0)
 
             if active_pt is not None:
                 ax, ay = self._world_to_screen(*active_pt)
-                cross_pen = QPen(QColor(accent.red(), accent.green(), accent.blue(), 140), 1.0)
+                ch_col = ortho_color if ortho_axis is not None else accent
+                cross_pen = QPen(QColor(ch_col.red(), ch_col.green(), ch_col.blue(), 145), 1.0)
                 painter.setPen(cross_pen)
                 painter.drawLine(QPointF(ax, 0), QPointF(ax, self.height()))
                 painter.drawLine(QPointF(0, ay), QPointF(self.width(), ay))
@@ -1205,7 +1255,7 @@ class PdfPreviewCanvas(QWidget):
                     painter.setPen(QPen(QColor("#22c55e"), 2.2))
                     painter.drawRect(QRectF(ax - 7, ay - 7, 14, 14))
 
-                self._paint_fast_loupe(painter, pm, page, active_pt)
+                self._paint_fast_loupe(painter, pm, page, active_pt, ortho_axis=ortho_axis)
 
         painter.end()
 
@@ -1215,6 +1265,7 @@ class PdfPreviewCanvas(QWidget):
         base_pm: Optional[QPixmap],
         page: PageConfig,
         world_pt: Point2D,
+        ortho_axis: Optional[str] = None,
     ) -> None:
         """60fps Loupe: instant crop while moving, upgrades to vector DisplayList clip after 55ms pause."""
         size = 148
@@ -1225,6 +1276,7 @@ class PdfPreviewCanvas(QWidget):
             return
 
         accent = QColor("#3b84d4" if self._dark_theme else "#2f75c3")
+        ring_color = QColor("#22c55e") if ortho_axis is not None else accent
         loupe_rect = QRectF(lx, ly, size, size)
         painter.save()
 
@@ -1281,7 +1333,7 @@ class PdfPreviewCanvas(QWidget):
         # Loupe crosshair & Osnap square
         cx = lx + size / 2.0
         cy = ly + size / 2.0
-        color = QColor("#22c55e") if self._snapped_pt is not None else accent
+        color = QColor("#22c55e") if (self._snapped_pt is not None or ortho_axis is not None) else accent
         painter.setPen(QPen(color, 1.2))
         painter.drawLine(QPointF(cx, ly), QPointF(cx, ly + size))
         painter.drawLine(QPointF(lx, cy), QPointF(lx + size, cy))
@@ -1292,17 +1344,29 @@ class PdfPreviewCanvas(QWidget):
 
         painter.restore()
 
-        # Loupe ring + OSNAP badge
-        painter.setPen(QPen(accent, 2.2))
+        # Loupe ring + OSNAP / ORTHO badge
+        painter.setPen(QPen(ring_color, 2.2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(loupe_rect)
 
-        badge_text = "OSNAP: LOCKED" if self._snapped_pt is not None else "FREE CURSOR"
-        badge_rect = QRectF(lx + 6, ly + size + 6, size - 12, 20)
+        if ortho_axis is not None and self._snapped_pt is not None:
+            badge_text = f"ORTHO {ortho_axis} · OSNAP"
+        elif ortho_axis is not None:
+            badge_text = f"ORTHO {ortho_axis} (SHIFT)"
+        elif self._snapped_pt is not None:
+            badge_text = "OSNAP: LOCKED"
+        else:
+            badge_text = "FREE CURSOR"
+
+        badge_rect = QRectF(lx + 4, ly + size + 6, size - 8, 20)
         painter.setBrush(QBrush(QColor(51, 55, 61, 235)))
-        painter.setPen(QPen(QColor("#525964"), 1))
+        painter.setPen(QPen(QColor("#22c55e") if ortho_axis is not None else QColor("#525964"), 1))
         painter.drawRoundedRect(badge_rect, 8, 8)
-        painter.setPen(QColor("#34d399") if self._snapped_pt is not None else QColor("#cbd5e1"))
+        painter.setPen(
+            QColor("#34d399")
+            if (self._snapped_pt is not None or ortho_axis is not None)
+            else QColor("#cbd5e1")
+        )
         font = QFont("Consolas", 8)
         font.setBold(True)
         painter.setFont(font)
@@ -1314,7 +1378,26 @@ class PdfPreviewCanvas(QWidget):
             self.cancel_pick_mode(emit=True)
             event.accept()
             return
+        if event.key() == Qt.Key.Key_Shift and self._pick_active:
+            if not self._ortho_lock:
+                self._ortho_lock = True
+                self._loupe_hq_image = None
+                self._loupe_timer.start()
+                self.update()
+            event.accept()
+            return
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Shift and self._pick_active:
+            if self._ortho_lock:
+                self._ortho_lock = False
+                self._loupe_hq_image = None
+                self._loupe_timer.start()
+                self.update()
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         if self._page is None:
@@ -1357,7 +1440,21 @@ class PdfPreviewCanvas(QWidget):
 
         if btn == Qt.MouseButton.LeftButton:
             if self._pick_active:
-                pt = self._snapped_pt or self._screen_to_world(pos.x(), pos.y())
+                self.setFocus()
+                wx, wy = self._screen_to_world(pos.x(), pos.y())
+                self._hover_pt = (wx, wy)
+                self._ortho_lock = bool(
+                    event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                )
+                snap_idx = self._snap_index_cache.get(self._page.page_id)
+                max_r_pt = 14.0 / max(self._zoom, 0.05)
+                self._snapped_pt = (
+                    snap_idx.find_nearest((wx, wy), max_r_pt)
+                    if snap_idx is not None
+                    else None
+                )
+                resolved_pt, _ = self._resolve_active_pick_point()
+                pt = resolved_pt or (wx, wy)
                 self._pick_pts.append(pt)
                 if len(self._pick_pts) == 1:
                     self.pick_step_changed.emit(2)
@@ -1389,20 +1486,30 @@ class PdfPreviewCanvas(QWidget):
         wx, wy = self._screen_to_world(pos.x(), pos.y())
         self._hover_pt = (wx, wy)
 
-        # Emit real-world 1:1 CAD coordinates (bottom-left origin)
-        pt_to_cad = self._page.scale.pdf_pt_to_cad_units()
-        cad_x = wx * pt_to_cad
-        cad_y = (self._page.height_pt - wy) * pt_to_cad
-        self.cursor_moved.emit(cad_x, cad_y)
-
         if self._pick_active:
+            self._ortho_lock = bool(
+                event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+            )
             snap_idx = self._snap_index_cache.get(self._page.page_id)
             max_r_pt = 14.0 / max(self._zoom, 0.05)
             self._snapped_pt = (
                 snap_idx.find_nearest((wx, wy), max_r_pt) if snap_idx is not None else None
             )
+            active_pt, _ = self._resolve_active_pick_point()
+            emit_x, emit_y = active_pt if active_pt is not None else (wx, wy)
+            pt_to_cad = self._page.scale.pdf_pt_to_cad_units()
+            self.cursor_moved.emit(
+                emit_x * pt_to_cad, (self._page.height_pt - emit_y) * pt_to_cad
+            )
             self._loupe_timer.start()
             self.update()
+            return
+
+        # Emit real-world 1:1 CAD coordinates (bottom-left origin)
+        pt_to_cad = self._page.scale.pdf_pt_to_cad_units()
+        cad_x = wx * pt_to_cad
+        cad_y = (self._page.height_pt - wy) * pt_to_cad
+        self.cursor_moved.emit(cad_x, cad_y)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._is_panning and event.button() == self._pan_button:

@@ -115,6 +115,48 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     assert abs((cam_after.pan_x - cam_before.pan_x) - 60.0) < 1e-3
     assert abs((cam_after.pan_y - cam_before.pan_y) - 45.0) < 1e-3
 
+    # Test Shift Ortho Lock (Horizontal & Vertical alignment during Pick 2 Points)
+    win.canvas.start_pick_mode()
+    p1_world = (100.0, 120.0)
+    win.canvas._pick_pts = [p1_world]
+    win.canvas._snapped_pt = None
+    # Horizontal-dominant hover (dx=80, dy=14) with Shift held -> locks Y to 120.0
+    win.canvas._hover_pt = (180.0, 134.0)
+    win.canvas._ortho_lock = True
+    h_pt, h_axis = win.canvas._resolve_active_pick_point()
+    assert h_axis == "H"
+    assert h_pt == (180.0, 120.0)
+    # Vertical-dominant hover (dx=12, dy=95) with Shift held -> locks X to 100.0
+    win.canvas._hover_pt = (112.0, 215.0)
+    v_pt, v_axis = win.canvas._resolve_active_pick_point()
+    assert v_axis == "V"
+    assert v_pt == (100.0, 215.0)
+    # Releasing Shift restores free cursor
+    win.canvas._ortho_lock = False
+    free_pt, free_axis = win.canvas._resolve_active_pick_point()
+    assert free_axis is None
+    assert free_pt == (112.0, 215.0)
+    # Verify actual Shift+LeftClick emits pure horizontal distance (ignoring dy drift)
+    emitted_dists = []
+    win.canvas.two_points_picked.disconnect()
+    win.canvas.two_points_picked.connect(lambda d: emitted_dists.append(d))
+    win.canvas._pick_pts = [(100.0, 120.0)]
+    win.canvas._snap_index_cache[win.canvas._page.page_id] = None  # pure click test
+    sx2, sy2 = win.canvas._world_to_screen(200.0, 135.0)
+    ev_shift_click = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        QPointF(sx2, sy2),
+        QPointF(sx2, sy2),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.ShiftModifier,
+    )
+    win.canvas.mousePressEvent(ev_shift_click)
+    assert len(emitted_dists) == 1
+    from app.models import PT_TO_MM
+    assert abs(emitted_dists[0] - (100.0 * PT_TO_MM)) < 1e-3
+    win.canvas.two_points_picked.connect(win._on_two_points_picked)
+
     # Test Escape key cancels Pick 2 Points
     assert win.canvas.is_pick_active() is True
     win._on_escape_pressed()
