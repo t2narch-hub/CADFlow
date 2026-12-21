@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import threading
 from typing import Dict, List, Optional, Tuple
 
@@ -19,6 +20,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -40,12 +42,21 @@ from app import __author__, __version__
 from app.core.batch_runner import run_export_batch
 from app.core.pdf_analyzer import analyze_pdf
 from app.core.progress import EtaEstimator, TaskCancelledError, format_duration
+from app.core.updater import (
+    AppUpdateController,
+    ReleaseInfo,
+    cleanup_old_update_artifacts,
+    current_exe_path,
+    current_version_label,
+    launch_windows_self_update,
+)
 from app.i18n import tr
 from app.models import ExportOptions, ExportPageReport, PageConfig
 from app.ui.panels import FilesPagesPanel, InspectorPanel, PickScaleDialog
 from app.ui.pdf_canvas import CameraState, PdfPreviewCanvas
 from app.ui.progress_widgets import FloatingProgressPill, StatusBarProgressWidget
 from app.ui.theme import asset_path, build_palette, build_stylesheet
+from app.ui.update_dialog import UpdateDialog, make_update_icon
 
 
 class _ExportWorker(QThread):
@@ -167,8 +178,20 @@ class MainWindow(QMainWindow):
         self._hide_progress_timer.timeout.connect(self._hide_task_progress)
 
         self._build_ui()
+
+        # In-app online Auto-Updater (checks GitHub Release latest/version.json silently)
+        cleanup_old_update_artifacts()
+        self._manual_update_check = False
+        self.updater = AppUpdateController(parent=self)
+        self.updater.update_available.connect(self._on_update_available)
+        self.updater.up_to_date.connect(self._on_up_to_date)
+        self.updater.check_failed.connect(self._on_update_check_failed)
+
         self._apply_theme()
         self._retranslate()
+
+        if self._ui_settings.value("updates/auto_check", True, type=bool):
+            QTimer.singleShot(2500, lambda: self.updater.check_async(manual=False))
 
         # Global Escape shortcut cancels Pick 2 Points immediately regardless of focus
         self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
@@ -234,6 +257,16 @@ class MainWindow(QMainWindow):
             self.view_buttons[mode] = btn
         hl.addWidget(seg_box)
         hl.addStretch(1)
+
+        # Non-intrusive tonal Update Available pill (hidden until newer build detected)
+        self.btn_update = QPushButton("Update")
+        self.btn_update.setObjectName("updatePillBtn")
+        self.btn_update.setFixedHeight(28)
+        self.btn_update.setIconSize(QSize(15, 15))
+        self.btn_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_update.setVisible(False)
+        self.btn_update.clicked.connect(self._open_update_dialog)
+        hl.addWidget(self.btn_update)
 
         # Segmented Light / Dark Grey switcher
         theme_box = QFrame()
@@ -458,7 +491,7 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(root)
 
-    # ---- Theme, About & Localization ----
+    # ---- Theme, About, Auto-Updater & Localization ----
     def _apply_theme(self) -> None:
         app = QApplication.instance()
         if app is not None:
@@ -470,6 +503,17 @@ class MainWindow(QMainWindow):
         for b in (self.btn_light, self.btn_dark):
             b.style().unpolish(b)
             b.style().polish(b)
+        upd_bg = "#243b55" if self._dark_theme else "#dbeafe"
+        upd_hover = "#2f4e71" if self._dark_theme else "#bfdbfe"
+        upd_fg = "#93c5fd" if self._dark_theme else "#1d4ed8"
+        upd_bd = "#3b6694" if self._dark_theme else "#93c5fd"
+        self.btn_update.setStyleSheet(
+            f"QPushButton#updatePillBtn {{ background-color: {upd_bg}; color: {upd_fg}; "
+            f"border: 1px solid {upd_bd}; border-radius: 14px; padding: 0 11px 0 9px; "
+            f"font-size: 12px; font-weight: 600; }}"
+            f"QPushButton#updatePillBtn:hover {{ background-color: {upd_hover}; }}"
+        )
+        self.btn_update.setIcon(make_update_icon(upd_fg, size=15))
 
     def _set_theme(self, dark: bool) -> None:
         self._dark_theme = dark
@@ -479,10 +523,74 @@ class MainWindow(QMainWindow):
         self._dark_theme = not self._dark_theme
         self._apply_theme()
 
+    def _check_for_updates_manual(self) -> None:
+        self._manual_update_check = True
+        self.updater.check_async(manual=True)
+
+    def _on_update_available(self, info: object) -> None:
+        if not isinstance(info, ReleaseInfo):
+            return
+        self.btn_update.setText(tr(self._lang, "update_pill", version=f"v{info.version}"))
+        self.btn_update.setToolTip(tr(self._lang, "update_pill_tip"))
+        self.btn_update.setVisible(True)
+        if self._manual_update_check:
+            self._manual_update_check = False
+            self._open_update_dialog(info)
+
+    def _on_up_to_date(self, cur_label: str) -> None:
+        self._manual_update_check = False
+        QMessageBox.information(
+            self,
+            tr(self._lang, "update_up_to_date_title"),
+            tr(self._lang, "update_up_to_date_msg", version=cur_label),
+        )
+
+    def _on_update_check_failed(self, err: str) -> None:
+        self._manual_update_check = False
+        QMessageBox.warning(
+            self,
+            "CADFlow",
+            tr(self._lang, "update_check_failed", error=err),
+        )
+
+    def _open_update_dialog(self, info: object = None) -> None:
+        release = info if isinstance(info, ReleaseInfo) else self.updater.latest_release
+        if release is None:
+            self._check_for_updates_manual()
+            return
+        dlg = UpdateDialog(
+            release=release,
+            updater=self.updater,
+            lang=self._lang,
+            dark_mode=self._dark_theme,
+            on_apply_callback=self._apply_staged_update,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _apply_staged_update(self, staged_exe_path: str) -> None:
+        """Stop active workers/caches, launch Windows EXE swapper, and quit cleanly."""
+        self._eta_timer.stop()
+        self._hide_progress_timer.stop()
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self._export_worker.request_cancel()
+            self._export_worker.wait(3000)
+        if self._load_worker is not None and self._load_worker.isRunning():
+            self._load_worker.request_cancel()
+            self._load_worker.wait(3000)
+        self.canvas.close_caches()
+        exe = current_exe_path()
+        if exe is not None and sys.platform == "win32":
+            launch_windows_self_update(exe, Path(staged_exe_path))
+            self.updater.shutdown()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
     def _show_about_dialog(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle("About CADFlow")
-        dlg.setFixedWidth(320)
+        dlg.setFixedWidth(350)
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(20, 20, 20, 18)
         lay.setSpacing(10)
@@ -500,7 +608,7 @@ class MainWindow(QMainWindow):
             logo_lbl.setPixmap(pm)
         lay.addWidget(logo_lbl)
 
-        title = QLabel(f"CADFlow v{__version__}")
+        title = QLabel(f"CADFlow {current_version_label()}")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet("font-size: 16px; font-weight: 700;")
         lay.addWidget(title)
@@ -513,13 +621,29 @@ class MainWindow(QMainWindow):
 
         author_lbl = QLabel(f"Author: {__author__}")
         author_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        author_lbl.setStyleSheet("font-size: 13px; font-weight: 700; padding: 6px;")
+        author_lbl.setStyleSheet("font-size: 13px; font-weight: 700; padding: 4px;")
         lay.addWidget(author_lbl)
+
+        chk_auto = QCheckBox(tr(self._lang, "update_auto_check"))
+        chk_auto.setChecked(self._ui_settings.value("updates/auto_check", True, type=bool))
+        chk_auto.toggled.connect(
+            lambda checked: self._ui_settings.setValue("updates/auto_check", bool(checked))
+        )
+        lay.addWidget(chk_auto)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_check = QPushButton(tr(self._lang, "update_check_btn"))
+        btn_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_check.clicked.connect(lambda: (dlg.accept(), self._check_for_updates_manual()))
+        btn_row.addWidget(btn_check)
 
         btn_ok = QPushButton("OK")
         btn_ok.setObjectName("primaryBtn")
+        btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_ok.clicked.connect(dlg.accept)
-        lay.addWidget(btn_ok)
+        btn_row.addWidget(btn_ok)
+        lay.addLayout(btn_row)
         dlg.exec()
 
     def _on_dpi_changed(self) -> None:
@@ -528,6 +652,7 @@ class MainWindow(QMainWindow):
             self.canvas.set_preview_dpi(int(dpi))
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self.updater.shutdown()
         self._eta_timer.stop()
         self._hide_progress_timer.stop()
         if self._export_worker is not None and self._export_worker.isRunning():
@@ -551,6 +676,11 @@ class MainWindow(QMainWindow):
         self.view_buttons["highlight"].setText(tr(self._lang, "view_highlight"))
         self.view_buttons["cleaned"].setText(tr(self._lang, "view_cleaned"))
         self.btn_lang.setText(self._lang.upper())
+        if self.updater.latest_release is not None and self.btn_update.isVisible():
+            self.btn_update.setText(
+                tr(self._lang, "update_pill", version=f"v{self.updater.latest_release.version}")
+            )
+            self.btn_update.setToolTip(tr(self._lang, "update_pill_tip"))
         self.btn_fit.setText(tr(self._lang, "fit"))
         self.btn_banner_cancel.setText(tr(self._lang, "cancel_pick"))
         self.lbl_status.setText(tr(self._lang, "status_ready"))
