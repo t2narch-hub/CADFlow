@@ -45,6 +45,7 @@ from app.core.progress import EtaEstimator, TaskCancelledError, format_duration
 from app.core.updater import (
     AppUpdateController,
     ReleaseInfo,
+    can_overwrite_exe,
     cleanup_old_update_artifacts,
     current_exe_path,
     current_version_label,
@@ -569,7 +570,18 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _apply_staged_update(self, staged_exe_path: str) -> None:
-        """Stop active workers/caches, launch Windows EXE swapper, and quit cleanly."""
+        """Verify write access, stop active workers/caches, launch Windows EXE swapper, and quit cleanly."""
+        exe = current_exe_path()
+        if exe is not None and sys.platform == "win32" and not can_overwrite_exe(exe):
+            QMessageBox.warning(
+                self,
+                "Folder Permission Required",
+                f"Cannot overwrite '{exe.name}' directly in:\n{exe.parent}\n\n"
+                "Please move CADFlow.exe to Desktop or Documents (writable folder), "
+                f"or replace it manually using the verified update file:\n{staged_exe_path}",
+            )
+            return
+
         self._eta_timer.stop()
         self._hide_progress_timer.stop()
         if self._export_worker is not None and self._export_worker.isRunning():
@@ -579,13 +591,16 @@ class MainWindow(QMainWindow):
             self._load_worker.request_cancel()
             self._load_worker.wait(3000)
         self.canvas.close_caches()
-        exe = current_exe_path()
         if exe is not None and sys.platform == "win32":
-            launch_windows_self_update(exe, Path(staged_exe_path))
             self.updater.shutdown()
-            app = QApplication.instance()
-            if app is not None:
-                app.quit()
+            launch_windows_self_update(exe, Path(staged_exe_path))
+            QTimer.singleShot(50, self._quit_for_update)
+
+    def _quit_for_update(self) -> None:
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _show_about_dialog(self) -> None:
         dlg = QDialog(self)
