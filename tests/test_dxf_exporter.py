@@ -132,3 +132,122 @@ def test_batch_combined_dxf_and_scan_skipping(sample_pdf: str, tmp_path: Path) -
 
     doc = ezdxf.readfile(rep.dxf_paths[0])
     assert len(doc.audit().errors) == 0
+
+
+def test_dxf_truetype_font_mapping_and_width_calibration() -> None:
+    from app.core.dxf_exporter import (
+        _compute_span_width_factor,
+        _escape_mtext,
+        _resolve_ttf_font_spec,
+    )
+
+    # Subset prefix stripping + Bold/Italic/Family mapping to guaranteed Windows core TTFs
+    s_reg = _resolve_ttf_font_spec("ABCDEE+ArialMT", flags=0)
+    assert s_reg.style_name == "Standard"
+    assert s_reg.ttf_file == "arial.ttf"
+    assert s_reg.family == "Arial"
+
+    s_bold = _resolve_ttf_font_spec("XYZABC+Helvetica-Bold", flags=16)
+    assert s_bold.style_name == "CADFLOW_ARIAL_B"
+    assert s_bold.ttf_file == "arialbd.ttf"
+    assert s_bold.bold is True
+
+    s_narrow = _resolve_ttf_font_spec("ABCDEF+ArialNarrow-Bold", flags=16)
+    assert s_narrow.ttf_file == "arialbd.ttf"
+    assert s_narrow.is_condensed_hint is True
+
+    s_calibri = _resolve_ttf_font_spec("BCDEFG+Calibri-Italic", flags=2)
+    assert s_calibri.family == "Calibri"
+    assert s_calibri.ttf_file == "calibrii.ttf"
+
+    s_serif = _resolve_ttf_font_spec("TimesNewRomanPS-BoldMT", flags=20)
+    assert s_serif.family == "Times New Roman"
+    assert s_serif.ttf_file == "timesbd.ttf"
+
+    s_mono = _resolve_ttf_font_spec("CourierNewPSMT", flags=8)
+    assert s_mono.family == "Consolas"
+    assert s_mono.ttf_file == "consola.ttf"
+
+    # Exact width factor calibration: "MECHANICAL" in 12pt Arial Regular is ~78.67 pt wide
+    wf_normal = _compute_span_width_factor(
+        "MECHANICAL", (0.0, 0.0, 78.67, 14.0), (1.0, 0.0), 12.0, s_reg
+    )
+    assert abs(wf_normal - 1.0) < 0.02
+
+    # Condensed span (~75% of Arial Regular width) should calibrate to ~0.75
+    wf_cond = _compute_span_width_factor(
+        "MECHANICAL", (0.0, 0.0, 59.0, 14.0), (1.0, 0.0), 12.0, s_reg
+    )
+    assert 0.72 <= wf_cond <= 0.78
+
+    # Vertical text (90 deg) uses bbox height
+    wf_vert = _compute_span_width_factor(
+        "MECHANICAL", (0.0, 0.0, 14.0, 59.0), (0.0, -1.0), 12.0, s_reg
+    )
+    assert 0.72 <= wf_vert <= 0.78
+
+    # MTEXT control characters escaped safely
+    assert _escape_mtext(r"A\B {C}") == r"A\\B \{C\}"
+
+
+def test_dxf_export_truetype_styles_escaped_text_and_unicode(tmp_path: Path) -> None:
+    import pymupdf as fitz
+
+    pdf_path = tmp_path / "fonts_test.pdf"
+    pdf = fitz.open()
+    page = pdf.new_page(width=595, height=420)
+    # Normal + Bold + Condensed (via horizontal scaling matrix) + special braces + Serif
+    page.insert_text((40, 80), "MECHANICAL", fontsize=12, fontname="helv")
+    page.insert_text((40, 110), "LOUVRE FACED {SUPPLY\\AIR}", fontsize=10, fontname="hebo")
+    page.insert_text((40, 140), "TIMES SERIF NOTE", fontsize=10, fontname="tiro")
+    page.insert_text((40, 170), "MONO CODE 1234", fontsize=10, fontname="cour")
+    # Condensed text via horizontal 0.75x morph around pivot
+    pivot = fitz.Point(40, 210)
+    page.insert_text(
+        pivot,
+        "SWIVELLING LONG-THROW AIR JET NOZZLE",
+        fontsize=10,
+        fontname="helv",
+        morph=(pivot, fitz.Matrix(0.75, 1.0)),
+    )
+    pdf.save(str(pdf_path))
+    pdf.close()
+
+    pages = analyze_pdf(str(pdf_path))
+    pages[0].scale.scale_denominator = 100.0
+    pages[0].scale.unit = "mm"
+
+    opts = ExportOptions(export_clean_pdf=False, export_dxf=True)
+    dxf_paths, _, _ = export_pages_to_dxf(str(pdf_path), [pages[0]], opts, str(tmp_path))
+    assert len(dxf_paths) == 1
+
+    doc = ezdxf.readfile(dxf_paths[0])
+    assert len(doc.audit().errors) == 0
+
+    # Standard style must be Arial TrueType (never blocky txt.shx!)
+    std = doc.styles.get("Standard")
+    assert std.dxf.font.lower() == "arial.ttf"
+    assert std.get_extended_font_data() == ("Arial", False, False)
+
+    # Bold / Times / Consolas TrueType styles created with proper Windows extended font data
+    assert "CADFLOW_ARIAL_B" in doc.styles
+    assert doc.styles.get("CADFLOW_ARIAL_B").get_extended_font_data() == ("Arial", False, True)
+    assert "CADFLOW_TIMES" in doc.styles
+    assert doc.styles.get("CADFLOW_TIMES").get_extended_font_data() == ("Times New Roman", False, False)
+    assert "CADFLOW_CONSOLAS" in doc.styles
+    assert doc.styles.get("CADFLOW_CONSOLAS").get_extended_font_data() == ("Consolas", False, False)
+
+    mtexts = list(doc.modelspace().query("MTEXT"))
+    plain_map = {m.plain_text(): m for m in mtexts}
+    assert "MECHANICAL" in plain_map
+    assert "LOUVRE FACED {SUPPLY\\AIR}" in plain_map
+    assert plain_map["LOUVRE FACED {SUPPLY\\AIR}"].dxf.style == "CADFLOW_ARIAL_B"
+    assert "TIMES SERIF NOTE" in plain_map
+    assert plain_map["TIMES SERIF NOTE"].dxf.style == "CADFLOW_TIMES"
+    assert "MONO CODE 1234" in plain_map
+    assert plain_map["MONO CODE 1234"].dxf.style == "CADFLOW_CONSOLAS"
+
+    # Condensed 0.75x span must carry inline \W width calibration <= 0.80
+    cond_m = plain_map["SWIVELLING LONG-THROW AIR JET NOZZLE"]
+    assert "\\W0.7" in cond_m.text or "\\W0.80;" in cond_m.text
+

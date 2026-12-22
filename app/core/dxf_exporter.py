@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -173,6 +175,296 @@ def _choose_layer_name(
     if raw_layer and raw_layer.strip():
         return _sanitize_layer_name(raw_layer)
     return "PDF_TEXT" if is_text else "PDF_GEOMETRY"
+
+
+# ---------------------------------------------------------------------------
+# TrueType Font Mapping & Exact Per-Span Width Calibration (AutoCAD R2018)
+# ---------------------------------------------------------------------------
+
+_SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
+
+# Exact Arial Regular glyph advance widths in EM units (unitsPerEm = 2048).
+# Used to calibrate MTEXT inline \W<factor>; against the PDF span's true bbox
+# so text never overflows table cells or collides with adjacent spans in AutoCAD.
+_ARIAL_ADV_EM: Dict[str, float] = {
+    " ": 0.278, "!": 0.278, '"': 0.355, "#": 0.556, "$": 0.556, "%": 0.889,
+    "&": 0.667, "'": 0.191, "(": 0.333, ")": 0.333, "*": 0.389, "+": 0.584,
+    ",": 0.278, "-": 0.333, ".": 0.278, "/": 0.278,
+    "0": 0.556, "1": 0.556, "2": 0.556, "3": 0.556, "4": 0.556,
+    "5": 0.556, "6": 0.556, "7": 0.556, "8": 0.556, "9": 0.556,
+    ":": 0.278, ";": 0.278, "<": 0.584, "=": 0.584, ">": 0.584, "?": 0.556, "@": 1.015,
+    "A": 0.667, "B": 0.667, "C": 0.722, "D": 0.722, "E": 0.667, "F": 0.611,
+    "G": 0.778, "H": 0.722, "I": 0.278, "J": 0.500, "K": 0.667, "L": 0.556,
+    "M": 0.833, "N": 0.722, "O": 0.778, "P": 0.667, "Q": 0.778, "R": 0.722,
+    "S": 0.667, "T": 0.611, "U": 0.722, "V": 0.667, "W": 0.944, "X": 0.667,
+    "Y": 0.667, "Z": 0.611,
+    "[": 0.278, "\\": 0.278, "]": 0.278, "^": 0.469, "_": 0.556, "`": 0.333,
+    "a": 0.556, "b": 0.556, "c": 0.500, "d": 0.556, "e": 0.556, "f": 0.278,
+    "g": 0.556, "h": 0.556, "i": 0.222, "j": 0.222, "k": 0.500, "l": 0.222,
+    "m": 0.833, "n": 0.556, "o": 0.556, "p": 0.556, "q": 0.556, "r": 0.333,
+    "s": 0.500, "t": 0.278, "u": 0.556, "v": 0.500, "w": 0.722, "x": 0.500,
+    "y": 0.500, "z": 0.500,
+    "{": 0.334, "|": 0.260, "}": 0.334, "~": 0.584,
+    # Common CAD / Vietnamese symbols
+    "Đ": 0.722, "đ": 0.556, "Ø": 0.778, "ø": 0.611, "°": 0.400, "±": 0.549,
+    "²": 0.333, "³": 0.333, "×": 0.584, "÷": 0.549, "–": 0.556, "—": 1.000,
+    "•": 0.350, "©": 0.737, "®": 0.737, "™": 1.000, "µ": 0.576, "Ω": 0.750,
+}
+
+
+@dataclass(frozen=True)
+class _TtfFontSpec:
+    style_name: str
+    ttf_file: str
+    family: str
+    bold: bool
+    italic: bool
+    cap_ratio: float
+    width_scale: float
+    is_mono: bool = False
+    is_condensed_hint: bool = False
+
+
+_CONDENSED_KEYWORDS = (
+    "narrow", "cond", "cnbt", "cn-", "-cn", "compress", "compact",
+    "isocp", "isoct", "simplex", "romans", "romand", "din", "barlow",
+)
+
+
+def _resolve_ttf_font_spec(raw_font: Optional[str], flags: int = 0) -> _TtfFontSpec:
+    """Map any PDF font name + PyMuPDF flags to a guaranteed Windows core TrueType font.
+
+    Every returned TTF ships pre-installed on all Windows 10/11 systems and has
+    complete Unicode / Vietnamese glyph coverage, preventing AutoCAD FONTALT
+    fallback to blocky SHX fonts (txt.shx / simplex.shx).
+    """
+    cleaned = _SUBSET_PREFIX_RE.sub("", (raw_font or "").strip())
+    low = cleaned.lower()
+
+    is_bold = bool(flags & 16) or any(
+        tok in low for tok in ("bold", "heavy", "black", "demi", "semibold", "-bd", "_bd", "medi")
+    )
+    is_italic = bool(flags & 2) or any(
+        tok in low for tok in ("italic", "oblique", "slant", "-it", "_it", "boldit", "-bi")
+    )
+    is_condensed = any(tok in low for tok in _CONDENSED_KEYWORDS) or bool(
+        re.search(r"(^|[^a-z])cn([^a-z]|$)", low)
+    )
+
+    # Monospace -> Consolas (core Windows TTF)
+    if bool(flags & 8) or any(
+        tok in low for tok in ("consola", "courier", "mono", "lucida console", "menlo", "inconsolata")
+    ):
+        if is_bold and is_italic:
+            return _TtfFontSpec("CADFLOW_CONSOLAS_BI", "consolaz.ttf", "Consolas", True, True, 0.638, 0.55, is_mono=True)
+        if is_bold:
+            return _TtfFontSpec("CADFLOW_CONSOLAS_B", "consolab.ttf", "Consolas", True, False, 0.638, 0.55, is_mono=True)
+        if is_italic:
+            return _TtfFontSpec("CADFLOW_CONSOLAS_I", "consolai.ttf", "Consolas", False, True, 0.638, 0.55, is_mono=True)
+        return _TtfFontSpec("CADFLOW_CONSOLAS", "consola.ttf", "Consolas", False, False, 0.638, 0.55, is_mono=True)
+
+    # Serif -> Times New Roman (core Windows TTF)
+    if (
+        any(tok in low for tok in ("times", "georgia", "cambria", "garamond", "palatino", "serif"))
+        and "sans" not in low
+    ) or (bool(flags & 4) and not any(tok in low for tok in ("arial", "helv", "calibri", "tahoma", "verdana", "segoe", "swiss", "swis", "sans"))):
+        if is_bold and is_italic:
+            return _TtfFontSpec("CADFLOW_TIMES_BI", "timesbi.ttf", "Times New Roman", True, True, 0.662, 0.94)
+        if is_bold:
+            return _TtfFontSpec("CADFLOW_TIMES_B", "timesbd.ttf", "Times New Roman", True, False, 0.662, 0.96)
+        if is_italic:
+            return _TtfFontSpec("CADFLOW_TIMES_I", "timesi.ttf", "Times New Roman", False, True, 0.662, 0.90)
+        return _TtfFontSpec("CADFLOW_TIMES", "times.ttf", "Times New Roman", False, False, 0.662, 0.92)
+
+    # Named core Windows sans-serif fonts
+    if "calibri" in low:
+        if is_bold and is_italic:
+            return _TtfFontSpec("CADFLOW_CALIBRI_BI", "calibriz.ttf", "Calibri", True, True, 0.632, 0.94, is_condensed_hint=is_condensed)
+        if is_bold:
+            return _TtfFontSpec("CADFLOW_CALIBRI_B", "calibrib.ttf", "Calibri", True, False, 0.632, 0.94, is_condensed_hint=is_condensed)
+        if is_italic:
+            return _TtfFontSpec("CADFLOW_CALIBRI_I", "calibrii.ttf", "Calibri", False, True, 0.632, 0.90, is_condensed_hint=is_condensed)
+        return _TtfFontSpec("CADFLOW_CALIBRI", "calibri.ttf", "Calibri", False, False, 0.632, 0.90, is_condensed_hint=is_condensed)
+
+    if "tahoma" in low:
+        if is_bold and is_italic:
+            return _TtfFontSpec("CADFLOW_TAHOMA_BI", "tahomabd.ttf", "Tahoma", True, True, 0.727, 1.06, is_condensed_hint=is_condensed)
+        if is_bold:
+            return _TtfFontSpec("CADFLOW_TAHOMA_B", "tahomabd.ttf", "Tahoma", True, False, 0.727, 1.06, is_condensed_hint=is_condensed)
+        if is_italic:
+            return _TtfFontSpec("CADFLOW_TAHOMA_I", "tahoma.ttf", "Tahoma", False, True, 0.727, 1.00, is_condensed_hint=is_condensed)
+        return _TtfFontSpec("CADFLOW_TAHOMA", "tahoma.ttf", "Tahoma", False, False, 0.727, 1.00, is_condensed_hint=is_condensed)
+
+    if "verdana" in low:
+        if is_bold and is_italic:
+            return _TtfFontSpec("CADFLOW_VERDANA_BI", "verdanaz.ttf", "Verdana", True, True, 0.727, 1.18, is_condensed_hint=is_condensed)
+        if is_bold:
+            return _TtfFontSpec("CADFLOW_VERDANA_B", "verdanab.ttf", "Verdana", True, False, 0.727, 1.18, is_condensed_hint=is_condensed)
+        if is_italic:
+            return _TtfFontSpec("CADFLOW_VERDANA_I", "verdanai.ttf", "Verdana", False, True, 0.727, 1.12, is_condensed_hint=is_condensed)
+        return _TtfFontSpec("CADFLOW_VERDANA", "verdana.ttf", "Verdana", False, False, 0.727, 1.12, is_condensed_hint=is_condensed)
+
+    if "segoe" in low:
+        if is_bold and is_italic:
+            return _TtfFontSpec("CADFLOW_SEGOEUI_BI", "segoeuiz.ttf", "Segoe UI", True, True, 0.700, 0.98, is_condensed_hint=is_condensed)
+        if is_bold:
+            return _TtfFontSpec("CADFLOW_SEGOEUI_B", "segoeuib.ttf", "Segoe UI", True, False, 0.700, 0.98, is_condensed_hint=is_condensed)
+        if is_italic:
+            return _TtfFontSpec("CADFLOW_SEGOEUI_I", "segoeuii.ttf", "Segoe UI", False, True, 0.700, 0.94, is_condensed_hint=is_condensed)
+        return _TtfFontSpec("CADFLOW_SEGOEUI", "segoeui.ttf", "Segoe UI", False, False, 0.700, 0.94, is_condensed_hint=is_condensed)
+
+    # Default / Arial / Helvetica / Condensed CAD fonts -> Arial (100% guaranteed on Windows)
+    # Condensed fonts preserve their exact width via per-span \W<factor>; calibration.
+    if is_bold and is_italic:
+        return _TtfFontSpec("CADFLOW_ARIAL_BI", "arialbi.ttf", "Arial", True, True, 0.716, 1.045, is_condensed_hint=is_condensed)
+    if is_bold:
+        return _TtfFontSpec("CADFLOW_ARIAL_B", "arialbd.ttf", "Arial", True, False, 0.716, 1.045, is_condensed_hint=is_condensed)
+    if is_italic:
+        return _TtfFontSpec("CADFLOW_ARIAL_I", "ariali.ttf", "Arial", False, True, 0.716, 1.00, is_condensed_hint=is_condensed)
+    return _TtfFontSpec("Standard", "arial.ttf", "Arial", False, False, 0.716, 1.00, is_condensed_hint=is_condensed)
+
+
+def _ensure_text_style(
+    doc: ezdxf.document.Drawing,
+    spec: _TtfFontSpec,
+    style_cache: Dict[str, str],
+) -> str:
+    """Create or reuse a DXF TrueType STYLE table entry with Windows extended font data."""
+    name = spec.style_name
+    if name in style_cache:
+        return style_cache[name]
+    if name in doc.styles:
+        st = doc.styles.get(name)
+    else:
+        st = doc.styles.add(name, font=spec.ttf_file)
+    st.dxf.font = spec.ttf_file
+    st.dxf.width = 1.0
+    st.set_extended_font_data(spec.family, italic=spec.italic, bold=spec.bold)
+    style_cache[name] = name
+    return name
+
+
+def _escape_mtext(txt: str) -> str:
+    """Escape AutoCAD MTEXT control characters so literal backslashes/braces render safely."""
+    out = txt.replace("\u00a0", " ").replace("\t", "    ")
+    out = out.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    out = out.replace("\r\n", "\\P").replace("\r", "\\P").replace("\n", "\\P")
+    return out
+
+
+def _char_adv_em(ch: str) -> float:
+    """Return Arial-equivalent advance width in EM units for any Unicode character."""
+    adv = _ARIAL_ADV_EM.get(ch)
+    if adv is not None:
+        return adv
+    # Normalize accented Latin characters (e.g. Vietnamese Ắ, ệ, ư, ộ) to their base glyph
+    decomp = unicodedata.normalize("NFD", ch)
+    if decomp:
+        base = decomp[0]
+        base_adv = _ARIAL_ADV_EM.get(base)
+        if base_adv is not None:
+            return base_adv
+    cp = ord(ch)
+    if 0x3000 <= cp <= 0x9FFF or 0xAC00 <= cp <= 0xD7AF:
+        return 1.000  # CJK full-width glyph
+    return 0.556
+
+
+def _compute_span_width_factor(
+    txt: str,
+    bbox: Optional[Sequence[float]],
+    dir_vec: Tuple[float, float],
+    size_pt: float,
+    spec: _TtfFontSpec,
+) -> float:
+    """Compute MTEXT horizontal width factor (\\W<factor>;) matching the PDF span's bbox."""
+    fallback = 0.82 if spec.is_condensed_hint else 1.0
+    if not bbox or len(bbox) < 4 or size_pt <= 0.0:
+        return fallback
+
+    bw = max(float(bbox[2]) - float(bbox[0]), 0.0)
+    bh = max(float(bbox[3]) - float(bbox[1]), 0.0)
+    dx, dy = float(dir_vec[0]), float(dir_vec[1])
+    norm = math.hypot(dx, dy) or 1.0
+    ux = abs(dx) / norm
+    uy = abs(dy) / norm
+
+    if ux >= 0.96:
+        actual_len_pt = bw
+    elif uy >= 0.96:
+        actual_len_pt = bh
+    else:
+        # Exact de-projection of rotated bounding box along text baseline
+        actual_len_pt = max(ux * bw + uy * bh - 2.0 * ux * uy * (size_pt * 1.15), 0.0)
+
+    if actual_len_pt <= 1e-3:
+        return fallback
+
+    if spec.is_mono:
+        est_em = len(txt) * spec.width_scale
+    else:
+        est_em = sum(_char_adv_em(ch) for ch in txt) * spec.width_scale
+
+    est_len_pt = est_em * size_pt
+    if est_len_pt <= 1e-3:
+        return fallback
+
+    ratio = actual_len_pt / est_len_pt
+    stripped_len = len(txt.strip())
+
+    # Very short tokens (e.g. grid bubble "1", "A"): avoid noisy sidebearing stretch
+    if stripped_len <= 2:
+        if ratio < 0.90:
+            return max(0.55, min(1.0, ratio))
+        if ratio > 1.15:
+            return min(1.10, ratio)
+        return fallback if spec.is_condensed_hint else 1.0
+
+    # Normal spans: preserve exact PDF width so columns/tables/adjacent spans never collide
+    return max(0.50, min(1.10, ratio))
+
+
+def _resolve_true_font_size_pt(
+    span: dict, dir_vec: Tuple[float, float]
+) -> float:
+    """Recover true vertical EM font size (in PDF pt) for a text span.
+
+    PyMuPDF computes ``span['size']`` as ``sqrt(|det(Tm)|) * font_size``, which
+    underestimates height for horizontally condensed CAD text (e.g. AutoCAD
+    Width Factor 0.75 -> ``sqrt(0.75) = 0.866``). For orthogonal text, dividing
+    the perpendicular bbox dimension by ``ascender - descender`` recovers the
+    exact vertical EM height.
+    """
+    raw_size = max(float(span.get("size", 8.0)), 1.0)
+    bbox = span.get("bbox")
+    if not bbox or len(bbox) < 4:
+        return raw_size
+    asc = span.get("ascender")
+    desc = span.get("descender")
+    if asc is None or desc is None:
+        return raw_size
+    em_span = float(asc) - float(desc)
+    if not (0.5 <= em_span <= 2.0):
+        return raw_size
+
+    dx, dy = float(dir_vec[0]), float(dir_vec[1])
+    norm = math.hypot(dx, dy) or 1.0
+    ux = abs(dx) / norm
+    uy = abs(dy) / norm
+
+    if ux >= 0.96:
+        perp_pt = max(float(bbox[3]) - float(bbox[1]), 0.0)
+    elif uy >= 0.96:
+        perp_pt = max(float(bbox[2]) - float(bbox[0]), 0.0)
+    else:
+        return raw_size
+
+    if perp_pt <= 0.0:
+        return raw_size
+    derived = perp_pt / em_span
+    if 0.5 * raw_size <= derived <= 1.8 * raw_size:
+        return max(derived, 1.0)
+    return raw_size
 
 
 def _add_page_to_dxf(
@@ -419,6 +711,7 @@ def _add_page_to_dxf(
         raise TaskCancelledError()
     if progress_cb:
         progress_cb(0.90, "Exporting UTF-8 MTEXT")
+    text_style_cache: Dict[str, str] = {}
     text_dict = pdf_page.get_text("dict")
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
@@ -431,13 +724,28 @@ def _add_page_to_dxf(
                 txt = span.get("text", "")
                 if not txt or not txt.strip():
                     continue
+                bbox = span.get("bbox")
                 origin = span.get("origin")
                 if not origin:
-                    bbox = span.get("bbox", (0, 0, 0, 0))
-                    origin = (bbox[0], bbox[3])
+                    b = bbox or (0, 0, 0, 0)
+                    origin = (b[0], b[3])
                 ox, oy = to_cad(float(origin[0]), float(origin[1]))
-                size_pt = max(float(span.get("size", 8.0)), 1.0)
-                char_height = size_pt * pt_to_cad * 0.72
+                size_pt = _resolve_true_font_size_pt(span, (dx, dy))
+
+                font_spec = _resolve_ttf_font_spec(
+                    span.get("font"), int(span.get("flags", 0))
+                )
+                style_name = _ensure_text_style(doc, font_spec, text_style_cache)
+                char_height = size_pt * pt_to_cad * font_spec.cap_ratio
+                width_factor = _compute_span_width_factor(
+                    txt, bbox, (dx, dy), size_pt, font_spec
+                )
+
+                escaped_txt = _escape_mtext(txt)
+                if abs(width_factor - 1.0) >= 0.025:
+                    mtext_payload = f"{{\\W{width_factor:.2f};{escaped_txt}}}"
+                else:
+                    mtext_payload = escaped_txt
 
                 color_int = int(span.get("color", 0))
                 tr_r = ((color_int >> 16) & 0xFF) / 255.0
@@ -455,6 +763,7 @@ def _add_page_to_dxf(
                 t_attribs = {
                     "layer": t_layer,
                     "color": t_aci,
+                    "style": style_name,
                     "char_height": char_height,
                     "rotation": angle_deg,
                     "attachment_point": 7,  # Bottom-Left matches PDF text baseline origin
@@ -462,7 +771,7 @@ def _add_page_to_dxf(
                 if t_tc is not None:
                     t_attribs["true_color"] = t_tc
                 try:
-                    mtext = msp.add_mtext(txt, dxfattribs=t_attribs)
+                    mtext = msp.add_mtext(mtext_payload, dxfattribs=t_attribs)
                     mtext.set_location((ox, oy), rotation=angle_deg, attachment_point=7)
                     entities_added += 1
                 except Exception:
@@ -482,6 +791,13 @@ def _create_metric_dxf_doc(unit: str) -> ezdxf.document.Drawing:
     doc.header["$DIMLFAC"] = 1.0
     doc.header["$DIMSCALE"] = 1.0
     doc.header["$DIMSTYLE"] = "Standard"
+    # Replace ezdxf's default blocky txt.shx style with crisp Windows TrueType Arial
+    # (proportional spacing + full UTF-8 / Vietnamese glyph support).
+    if "Standard" in doc.styles:
+        std_style = doc.styles.get("Standard")
+        std_style.dxf.font = "arial.ttf"
+        std_style.dxf.width = 1.0
+        std_style.set_extended_font_data("Arial", italic=False, bold=False)
     for ds_name in ("Standard", "EZDXF"):
         if ds_name in doc.dimstyles:
             ds = doc.dimstyles.get(ds_name)
