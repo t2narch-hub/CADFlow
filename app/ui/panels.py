@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from app.i18n import tr
 from app.models import (
+    PT_TO_MM,
     STANDARD_SCALES,
     ExportOptions,
     PageConfig,
@@ -44,13 +45,20 @@ class PickScaleDialog(QDialog):
         unit: str,
         current_scale: float,
         lang: str,
+        paper_dist_pt: Optional[float] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self._paper_mm = max(paper_dist_mm, 0.01)
+        self._paper_mm = max(paper_dist_mm, 1e-6)
+        self._paper_pt = (
+            max(paper_dist_pt, 1e-6)
+            if paper_dist_pt is not None and paper_dist_pt > 0.0
+            else self._paper_mm / PT_TO_MM
+        )
         self._unit = unit
         self._lang = lang
         self.calculated_scale: Optional[float] = None
+        self.exact_pt_to_mm: Optional[float] = None
         self.repick_requested: bool = False
 
         self.setWindowTitle(tr(lang, "pick_modal_title"))
@@ -63,7 +71,7 @@ class PickScaleDialog(QDialog):
         row_paper = QHBoxLayout()
         lbl_p = QLabel(tr(lang, "measured_paper"))
         lbl_p.setObjectName("mutedLabel")
-        val_p = QLabel(f"{self._paper_mm:.2f} mm")
+        val_p = QLabel(f"{self._paper_mm:.4f} mm")
         val_p.setStyleSheet("font-family: Consolas, monospace; font-weight: 600;")
         row_paper.addWidget(lbl_p)
         row_paper.addStretch()
@@ -103,10 +111,12 @@ class PickScaleDialog(QDialog):
         self._nearest_std: float = 100.0
         self._update_preview()
 
-    def _compute_ratio(self) -> float:
+    def _real_mm(self) -> float:
         val = self.spin_real.value()
-        real_mm = val * 1000.0 if self._unit == "m" else val
-        return max(real_mm / self._paper_mm, 0.01)
+        return val * 1000.0 if self._unit == "m" else val
+
+    def _compute_ratio(self) -> float:
+        return max(self._real_mm() / self._paper_mm, 0.01)
 
     def _update_preview(self) -> None:
         ratio = self._compute_ratio()
@@ -125,10 +135,15 @@ class PickScaleDialog(QDialog):
 
     def _on_apply_nearest(self) -> None:
         self.calculated_scale = float(self._nearest_std)
+        self.exact_pt_to_mm = None
         self.accept()
 
     def _on_apply(self) -> None:
-        self.calculated_scale = round(self._compute_ratio(), 4)
+        # Preserve FULL IEEE-754 float64 precision (never round to 4 decimals!) so
+        # entering 9000 exports exact 9000.000000 mm in AutoCAD and Revit.
+        real_mm = self._real_mm()
+        self.exact_pt_to_mm = real_mm / self._paper_pt
+        self.calculated_scale = self.exact_pt_to_mm / PT_TO_MM
         self.accept()
 
 
@@ -145,6 +160,7 @@ class GridAutoScaleDialog(QDialog):
         self._lang = lang
         self._result = result
         self.selected_scale: Optional[float] = None
+        self.selected_exact_pt_to_mm: Optional[float] = None
         self.pick_2_points_requested: bool = False
 
         self.setWindowTitle(tr(lang, "grid_dlg_title"))
@@ -157,6 +173,11 @@ class GridAutoScaleDialog(QDialog):
         has_scale = result.recommended_scale is not None and result.consensus_bays > 0
         if has_scale:
             ratio = float(result.recommended_scale)
+            exact_pt_mm = (
+                float(result.recommended_pt_to_mm)
+                if getattr(result, "recommended_pt_to_mm", None)
+                else ratio * PT_TO_MM
+            )
             nearest = float(result.nearest_standard_scale or ratio)
             lbl_sum = QLabel(
                 tr(
@@ -213,14 +234,15 @@ class GridAutoScaleDialog(QDialog):
             btn_std = QPushButton(
                 tr(lang, "use_nearest_scale", nearest=int(round(nearest)))
             )
-            btn_std.clicked.connect(lambda: self._accept_scale(nearest))
+            btn_std.clicked.connect(lambda: self._accept_scale(nearest, None))
 
             btn_exact = QPushButton(
-                f"{tr(lang, 'apply_scale')} (1:{ratio:.2f})"
+                f"{tr(lang, 'apply_scale')} (1:{ratio:.4f})"
             )
-            btn_exact.clicked.connect(lambda: self._accept_scale(round(ratio, 4)))
+            btn_exact.clicked.connect(lambda: self._accept_scale(ratio, exact_pt_mm))
 
-            if result.is_fit_to_page:
+            # Always highlight Exact ratio as primary when PDF coordinates deviate even slightly
+            if result.is_fit_to_page or abs(ratio - nearest) > 1e-4:
                 btn_exact.setObjectName("primaryBtn")
                 btn_row.addWidget(btn_std)
                 btn_row.addWidget(btn_exact)
@@ -256,8 +278,11 @@ class GridAutoScaleDialog(QDialog):
             btn_row.addWidget(btn_pick)
             lay.addLayout(btn_row)
 
-    def _accept_scale(self, scale: float) -> None:
+    def _accept_scale(
+        self, scale: float, exact_pt_to_mm: Optional[float]
+    ) -> None:
         self.selected_scale = float(scale)
+        self.selected_exact_pt_to_mm = exact_pt_to_mm
         self.accept()
 
     def _on_pick_instead(self) -> None:
@@ -908,8 +933,14 @@ class InspectorPanel(QFrame):
 
         s = page.scale
         self.spin_scale.setValue(s.scale_denominator)
+        if s.exact_pt_to_mm is not None:
+            self.spin_scale.setToolTip(f"Exact calibrated ratio: 1 : {s.scale_denominator:.8f}")
+        else:
+            self.spin_scale.setToolTip("")
         idx = self.combo_scale.findData(s.scale_denominator)
-        self.combo_scale.setCurrentIndex(idx if idx >= 0 else self.combo_scale.count() - 1)
+        self.combo_scale.setCurrentIndex(
+            idx if (idx >= 0 and s.exact_pt_to_mm is None) else self.combo_scale.count() - 1
+        )
         self._sync_unit_buttons(s.unit)
 
         self._syncing = False
@@ -1039,8 +1070,10 @@ class InspectorPanel(QFrame):
         if val is not None:
             self._syncing = True
             self.spin_scale.setValue(float(val))
+            self.spin_scale.setToolTip("")
             self._syncing = False
             self._page.scale.scale_denominator = float(val)
+            self._page.scale.exact_pt_to_mm = None
             self._page.scale.calibrated_by_2pt = False
             self.scale_changed.emit()
 
@@ -1048,6 +1081,8 @@ class InspectorPanel(QFrame):
         if self._syncing or self._page is None:
             return
         self._page.scale.scale_denominator = float(value)
+        self._page.scale.exact_pt_to_mm = None
+        self.spin_scale.setToolTip("")
         idx = self.combo_scale.findData(float(value))
         self._syncing = True
         self.combo_scale.setCurrentIndex(idx if idx >= 0 else self.combo_scale.count() - 1)

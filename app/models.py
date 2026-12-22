@@ -149,14 +149,24 @@ class ScaleSettings:
     scale_denominator: float = 100.0  # e.g., 100.0 means 1:100
     unit: str = "mm"  # "mm" or "m"
     calibrated_by_2pt: bool = False
+    # Direct exact float64 multiplier (real_mm / dist_pt) set by Pick 2 Points / Grid Exact
+    # to eliminate 4-decimal rounding & PT_TO_MM roundtrip drift (e.g. 8999.999 -> exact 9000.000).
+    exact_pt_to_mm: Optional[float] = None
 
     def pdf_pt_to_cad_units(self) -> float:
         """Return multiplier converting 1 PDF point -> 1:1 CAD drawing units."""
-        mm_factor = PT_TO_MM * self.scale_denominator
+        mm_factor = (
+            self.exact_pt_to_mm
+            if self.exact_pt_to_mm is not None and self.exact_pt_to_mm > 0.0
+            else PT_TO_MM * self.scale_denominator
+        )
         return mm_factor / 1000.0 if self.unit == "m" else mm_factor
 
     def paper_mm_to_cad_units(self, paper_mm: float) -> float:
-        real_mm = paper_mm * self.scale_denominator
+        if self.exact_pt_to_mm is not None and self.exact_pt_to_mm > 0.0:
+            real_mm = (paper_mm / PT_TO_MM) * self.exact_pt_to_mm
+        else:
+            real_mm = paper_mm * self.scale_denominator
         return real_mm / 1000.0 if self.unit == "m" else real_mm
 
     def clone(self) -> "ScaleSettings":
@@ -164,6 +174,7 @@ class ScaleSettings:
             scale_denominator=self.scale_denominator,
             unit=self.unit,
             calibrated_by_2pt=self.calibrated_by_2pt,
+            exact_pt_to_mm=self.exact_pt_to_mm,
         )
 
 

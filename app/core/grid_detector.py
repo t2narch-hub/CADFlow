@@ -65,6 +65,7 @@ class GridDetectionResult:
     grids: List[DetectedGridLine] = field(default_factory=list)
     bays: List[GridBayMatch] = field(default_factory=list)
     recommended_scale: Optional[float] = None
+    recommended_pt_to_mm: Optional[float] = None
     nearest_standard_scale: Optional[float] = None
     consensus_bays: int = 0
     total_adjacent_bays: int = 0
@@ -542,7 +543,14 @@ def detect_grids_and_scale(
             total_adjacent_bays=total_adjacent_bays,
         )
 
-    recommended = statistics.median(m.implied_scale for m in best_cluster)
+    total_dim_mm = sum(m.dim_value_mm for m in best_cluster)
+    total_gap_pt = sum(abs(m.coord_b_pt - m.coord_a_pt) for m in best_cluster)
+    if total_gap_pt > 1e-6:
+        exact_pt_to_mm = total_dim_mm / total_gap_pt
+        recommended = exact_pt_to_mm / PT_TO_MM
+    else:
+        recommended = statistics.median(m.implied_scale for m in best_cluster)
+        exact_pt_to_mm = recommended * PT_TO_MM
     nearest_std = min(STANDARD_SCALES, key=lambda sc: abs(sc - recommended))
     rel_err_std = abs(recommended - nearest_std) / nearest_std
     is_fit_to_page = rel_err_std > 0.004
@@ -562,6 +570,7 @@ def detect_grids_and_scale(
         grids=all_grids,
         bays=best_cluster,
         recommended_scale=recommended,
+        recommended_pt_to_mm=exact_pt_to_mm,
         nearest_standard_scale=nearest_std,
         consensus_bays=n_bays,
         total_adjacent_bays=total_adjacent_bays,

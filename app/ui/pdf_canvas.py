@@ -421,11 +421,15 @@ class PdfPreviewCanvas(QWidget):
         self._hover_pt: Optional[Point2D] = None
         self._snapped_pt: Optional[Point2D] = None
         self._snapped_res: Optional[SnapResult] = None
+        self._last_picked_dist_pt: Optional[float] = None
         self._osnap_enabled: bool = True
         self._ortho_lock: bool = False
 
         # Visual preview overlay for detected Construction Grids & matched bay dimensions
         self._grid_overlay: Optional[GridDetectionResult] = None
+
+    def last_picked_dist_pt(self) -> Optional[float]:
+        return self._last_picked_dist_pt
 
     def is_pick_active(self) -> bool:
         return self._pick_active
@@ -1877,7 +1881,8 @@ class PdfPreviewCanvas(QWidget):
                 elif len(self._pick_pts) == 2:
                     p1, p2 = self._pick_pts[0], self._pick_pts[1]
                     dist_pt = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-                    dist_mm = max(dist_pt * PT_TO_MM, 0.01)
+                    self._last_picked_dist_pt = max(dist_pt, 1e-6)
+                    dist_mm = max(dist_pt * PT_TO_MM, 1e-6)
                     self.two_points_picked.emit(dist_mm)
                 self.update()
                 return

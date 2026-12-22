@@ -251,3 +251,75 @@ def test_dxf_export_truetype_styles_escaped_text_and_unicode(tmp_path: Path) -> 
     cond_m = plain_map["SWIVELLING LONG-THROW AIR JET NOZZLE"]
     assert "\\W0.7" in cond_m.text or "\\W0.80;" in cond_m.text
 
+
+def test_dxf_absolute_exact_9000mm_calibration_precision(tmp_path: Path) -> None:
+    """Reproduce Revit 8999.999mm drift from PDF point truncation and verify exact 9000.000000mm."""
+    import pymupdf as fitz
+    from PySide6.QtWidgets import QApplication
+    from app.models import PT_TO_MM
+    from app.ui.panels import PickScaleDialog
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    # Realistic Revit/AutoCAD PDF where 90mm (=255.118110236...pt) is truncated in PDF/float32
+    # At naive 1:100.0000, 255.1180725 * PT_TO_MM * 100 = 8999.99867 mm -> Revit displays 8999.999!
+    from app.core.geometry_utils import SpatialVectorSnapIndex
+    from app.core.pdf_analyzer import extract_page_vector_snap_data
+
+    x1_pt = 100.0
+    x2_pt = x1_pt + 255.11808
+
+    pdf_path = tmp_path / "exact_9000.pdf"
+    pdf = fitz.open()
+    page = pdf.new_page(width=600, height=400)
+    sh = page.new_shape()
+    sh.draw_line(fitz.Point(x1_pt, 50.0), fitz.Point(x1_pt, 300.0))
+    sh.finish(color=(0, 0, 0), width=0.5, closePath=False)
+    sh.draw_line(fitz.Point(x2_pt, 50.0), fitz.Point(x2_pt, 300.0))
+    sh.finish(color=(0, 0, 0), width=0.5, closePath=False)
+    sh.commit()
+    pdf.save(str(pdf_path))
+    pdf.close()
+
+    # Snap both grid endpoints via SpatialVectorSnapIndex (exact Pick 2 Points flow)
+    snap_data = extract_page_vector_snap_data(str(pdf_path), 0)
+    idx = SpatialVectorSnapIndex(snap_data.segments)
+    s1 = idx.find_snap((x1_pt + 0.5, 50.5), max_radius=6.0)
+    s2 = idx.find_snap((x2_pt - 0.5, 50.5), max_radius=6.0)
+    assert s1 is not None and s2 is not None
+    picked_dist_pt = math.hypot(s2.point[0] - s1.point[0], s2.point[1] - s1.point[1])
+
+    # Calibrate via PickScaleDialog entering exact 9000.0 mm
+    dlg = PickScaleDialog(
+        paper_dist_mm=picked_dist_pt * PT_TO_MM,
+        unit="mm",
+        current_scale=100.0,
+        lang="en",
+        paper_dist_pt=picked_dist_pt,
+    )
+    dlg.spin_real.setValue(9000.0)
+    dlg._on_apply()
+    assert dlg.exact_pt_to_mm is not None
+    assert dlg.calculated_scale is not None
+    dlg.close()
+
+    pages = analyze_pdf(str(pdf_path))
+    p = pages[0]
+    p.scale.scale_denominator = dlg.calculated_scale
+    p.scale.exact_pt_to_mm = dlg.exact_pt_to_mm
+    p.scale.unit = "mm"
+
+    opts = ExportOptions(export_clean_pdf=False, export_dxf=True)
+    dxf_paths, _, _ = export_pages_to_dxf(str(pdf_path), [p], opts, str(tmp_path))
+    doc = ezdxf.readfile(dxf_paths[0])
+
+    xs = sorted(e.dxf.start.x for e in doc.modelspace().query("LINE"))
+    assert len(xs) == 2
+    dxf_dist_mm = xs[1] - xs[0]
+    # Must be exact to sub-nanometer (< 1e-6 mm), so Revit displays exact 9000.000!
+    assert abs(dxf_dist_mm - 9000.0) < 1e-6
+    revit_feet_roundtrip_mm = (dxf_dist_mm / 304.8) * 304.8
+    assert f"{revit_feet_roundtrip_mm:.3f}" == "9000.000"
+
+

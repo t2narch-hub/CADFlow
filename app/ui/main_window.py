@@ -1057,10 +1057,12 @@ class MainWindow(QMainWindow):
             unit=pc.scale.unit,
             current_scale=pc.scale.scale_denominator,
             lang=self._lang,
+            paper_dist_pt=self.canvas.last_picked_dist_pt(),
             parent=self,
         )
         if dlg.exec() == PickScaleDialog.DialogCode.Accepted and dlg.calculated_scale:
             pc.scale.scale_denominator = dlg.calculated_scale
+            pc.scale.exact_pt_to_mm = dlg.exact_pt_to_mm
             pc.scale.calibrated_by_2pt = True
             self._cancel_pick_mode()
             self.inspector.bind_page(pc)
@@ -1088,6 +1090,7 @@ class MainWindow(QMainWindow):
         self.canvas.set_grid_overlay(None)
         if accepted and dlg.selected_scale:
             pc.scale.scale_denominator = dlg.selected_scale
+            pc.scale.exact_pt_to_mm = dlg.selected_exact_pt_to_mm
             pc.scale.calibrated_by_2pt = True
             self.inspector.bind_page(pc)
             self._on_scale_changed()
@@ -1127,9 +1130,14 @@ class MainWindow(QMainWindow):
         self.lbl_sheet_info.setText(
             f"{pc.sheet_name} · {pc.width_mm:.0f}×{pc.height_mm:.0f} mm"
         )
-        self.lbl_scale_status.setText(
-            f"1:{pc.scale.scale_denominator:g} ({pc.scale.unit})"
-        )
+        if pc.scale.exact_pt_to_mm is not None:
+            self.lbl_scale_status.setText(
+                f"1:{pc.scale.scale_denominator:.4f} Exact ({pc.scale.unit})"
+            )
+        else:
+            self.lbl_scale_status.setText(
+                f"1:{pc.scale.scale_denominator:g} ({pc.scale.unit})"
+            )
 
         if pc.is_scan:
             self.lbl_banner.setText(tr(self._lang, "scan_warning"))
