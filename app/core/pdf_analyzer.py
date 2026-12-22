@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import pymupdf as fitz
 
 from app.core.geometry_utils import (
+    Circle2D,
     Point2D,
+    Segment2D,
     compute_subpaths_metrics_mm,
     sample_cubic_bezier,
+    try_fit_circle_from_beziers,
+    try_fit_circle_from_polyline,
 )
 from app.core.progress import CancelCheck, SubProgressCallback, TaskCancelledError
 from app.models import (
@@ -323,3 +329,214 @@ def extract_page_snap_points(
     finally:
         doc.close()
     return list(pts_set)
+
+
+_GRID_LAYER_KEYWORDS = ("grid", "axis", "truc", "luoi", "s-grid", "a-grid", "gl-", "gr-")
+
+
+@dataclass
+class PageVectorSnapData:
+    """Full-page vector geometry extracted for AutoCAD-style Osnap & Grid Detection."""
+
+    segments: List[Segment2D] = field(default_factory=list)
+    circles: List[Circle2D] = field(default_factory=list)
+    extra_points: List[Point2D] = field(default_factory=list)
+    grid_layer_segments: List[Segment2D] = field(default_factory=list)
+    page_width_pt: float = 0.0
+    page_height_pt: float = 0.0
+
+
+def extract_page_vector_snap_data(
+    pdf_path: str,
+    page_index: int,
+    cancel_check: Optional[CancelCheck] = None,
+    progress_cb: Optional[SubProgressCallback] = None,
+    min_seg_len_pt: float = 0.45,
+    soft_seg_budget: int = 220000,
+) -> PageVectorSnapData:
+    """Extract 100% of stroked vector segments, circles & curve anchors from a PDF page.
+
+    Key design guarantees vs legacy point-cloud snap:
+      - NEVER breaks early (so Grid Lines, Grid Bubbles & Dimensions at the end of heavy A0
+        Revit/AutoCAD PDF streams are always captured in full).
+      - Skips pure solid-fill hatch polygons (``stroke is None``) except thin filled line-rects.
+      - Keeps full float64 precision (no 0.01 pt rounding jitter).
+      - Fits circles from both cubic Bézier chains (2/3/4/8 arcs) and closed polylines
+        (10–128 facets) so Grid Bubbles work regardless of CAD PDF driver.
+    """
+    if cancel_check and cancel_check():
+        raise TaskCancelledError()
+
+    doc = fitz.open(pdf_path)
+    segments: List[Segment2D] = []
+    circles: List[Circle2D] = []
+    extra_points: List[Point2D] = []
+    grid_layer_segments: List[Segment2D] = []
+    min_len2 = min_seg_len_pt * min_seg_len_pt
+    long_min_len2 = 16.0  # 4.0 pt fallback threshold only if sheet exceeds 220k segments
+
+    try:
+        page = doc[page_index]
+        page_w = float(page.rect.width)
+        page_h = float(page.rect.height)
+        drawings = page.get_drawings()
+        total_d = len(drawings)
+        step_every = max(500, total_d // 16) if total_d > 0 else 500
+
+        for idx_d, d in enumerate(drawings):
+            if idx_d % step_every == 0:
+                if cancel_check and cancel_check():
+                    raise TaskCancelledError()
+                if progress_cb and total_d > 0:
+                    progress_cb(0.05 + 0.85 * (idx_d / float(total_d)), "Indexing vector Osnap")
+
+            items = d.get("items")
+            if not items:
+                continue
+
+            stroke_raw = d.get("color")
+            layer_name = (d.get("layer") or "").lower()
+            is_grid_layer = bool(layer_name) and any(
+                kw in layer_name for kw in _GRID_LAYER_KEYWORDS
+            )
+
+            # Skip pure fill-only solid hatches, EXCEPT thin filled rectangles plotted as lines
+            if stroke_raw is None:
+                if len(items) == 1 and items[0][0] == "re":
+                    r = items[0][1]
+                    rw = abs(float(r.x1) - float(r.x0))
+                    rh = abs(float(r.y1) - float(r.y0))
+                    if min(rw, rh) <= 1.6 and max(rw, rh) >= 10.0:
+                        if rw >= rh:
+                            ym = 0.5 * (float(r.y0) + float(r.y1))
+                            seg = (float(r.x0), ym, float(r.x1), ym)
+                        else:
+                            xm = 0.5 * (float(r.x0) + float(r.x1))
+                            seg = (xm, float(r.y0), xm, float(r.y1))
+                        segments.append(seg)
+                        if is_grid_layer:
+                            grid_layer_segments.append(seg)
+                continue
+
+            cur_min_len2 = long_min_len2 if len(segments) >= soft_seg_budget else min_len2
+
+            bezier_run: List[Tuple[Point2D, Point2D, Point2D, Point2D]] = []
+            poly_pts: List[Point2D] = []
+            poly_valid = True
+
+            def _flush_beziers() -> None:
+                if not bezier_run:
+                    return
+                fitted = try_fit_circle_from_beziers(bezier_run)
+                if fitted is None and len(bezier_run) in (2, 3, 4, 8):
+                    sampled: List[Point2D] = [bezier_run[0][0]]
+                    for b0, b1, b2, b3 in bezier_run:
+                        sampled.extend(sample_cubic_bezier(b0, b1, b2, b3, steps=4))
+                    fitted = try_fit_circle_from_polyline(
+                        sampled, rel_tol=0.04, min_vertices=8, min_radius=1.5
+                    )
+                if fitted is not None:
+                    circles.append(fitted)
+                    for b0, _, _, b3 in bezier_run:
+                        extra_points.append(b0)
+                        extra_points.append(b3)
+                else:
+                    for b0, b1, b2, b3 in bezier_run:
+                        extra_points.append(b0)
+                        extra_points.append(b3)
+                        # Add 2-chord approximation for larger curves so intersections snap cleanly
+                        chord2 = (b3[0] - b0[0]) ** 2 + (b3[1] - b0[1]) ** 2
+                        if chord2 >= 2.25:
+                            mx = 0.125 * (b0[0] + 3.0 * b1[0] + 3.0 * b2[0] + b3[0])
+                            my = 0.125 * (b0[1] + 3.0 * b1[1] + 3.0 * b2[1] + b3[1])
+                            segments.append((b0[0], b0[1], mx, my))
+                            segments.append((mx, my, b3[0], b3[1]))
+                bezier_run.clear()
+
+            def _add_seg(x1: float, y1: float, x2: float, y2: float) -> None:
+                dx = x2 - x1
+                dy = y2 - y1
+                if dx * dx + dy * dy >= cur_min_len2:
+                    seg = (x1, y1, x2, y2)
+                    segments.append(seg)
+                    if is_grid_layer:
+                        grid_layer_segments.append(seg)
+
+            for item in items:
+                op = item[0]
+                if op == "c":
+                    poly_valid = False
+                    bezier_run.append(
+                        (
+                            (float(item[1].x), float(item[1].y)),
+                            (float(item[2].x), float(item[2].y)),
+                            (float(item[3].x), float(item[3].y)),
+                            (float(item[4].x), float(item[4].y)),
+                        )
+                    )
+                    continue
+
+                _flush_beziers()
+
+                if op == "l":
+                    x1, y1 = float(item[1].x), float(item[1].y)
+                    x2, y2 = float(item[2].x), float(item[2].y)
+                    _add_seg(x1, y1, x2, y2)
+                    if poly_valid and len(poly_pts) <= 130:
+                        if not poly_pts:
+                            poly_pts.append((x1, y1))
+                            poly_pts.append((x2, y2))
+                        elif (
+                            abs(poly_pts[-1][0] - x1) <= 0.35
+                            and abs(poly_pts[-1][1] - y1) <= 0.35
+                        ):
+                            poly_pts.append((x2, y2))
+                        else:
+                            poly_valid = False
+                elif op == "re":
+                    poly_valid = False
+                    r = item[1]
+                    rx0, ry0 = float(r.x0), float(r.y0)
+                    rx1, ry1 = float(r.x1), float(r.y1)
+                    _add_seg(rx0, ry0, rx1, ry0)
+                    _add_seg(rx1, ry0, rx1, ry1)
+                    _add_seg(rx1, ry1, rx0, ry1)
+                    _add_seg(rx0, ry1, rx0, ry0)
+                elif op == "qu":
+                    poly_valid = False
+                    q = item[1]
+                    pts_q = (
+                        (float(q.ul.x), float(q.ul.y)),
+                        (float(q.ur.x), float(q.ur.y)),
+                        (float(q.lr.x), float(q.lr.y)),
+                        (float(q.ll.x), float(q.ll.y)),
+                    )
+                    for i_q in range(4):
+                        a_q = pts_q[i_q]
+                        b_q = pts_q[(i_q + 1) % 4]
+                        _add_seg(a_q[0], a_q[1], b_q[0], b_q[1])
+
+            _flush_beziers()
+
+            # Check if this stroked drawing was a tessellated closed polyline circle (e.g. Revit grid bubble)
+            if poly_valid and 10 <= len(poly_pts) <= 129:
+                if math.hypot(poly_pts[0][0] - poly_pts[-1][0], poly_pts[0][1] - poly_pts[-1][1]) <= 0.6:
+                    c_fit = try_fit_circle_from_polyline(poly_pts)
+                    if c_fit is not None:
+                        circles.append(c_fit)
+
+        if progress_cb:
+            progress_cb(1.0, f"Indexed {len(segments):,} strokes · {len(circles):,} circles")
+
+    finally:
+        doc.close()
+
+    return PageVectorSnapData(
+        segments=segments,
+        circles=circles,
+        extra_points=extra_points,
+        grid_layer_segments=grid_layer_segments,
+        page_width_pt=page_w,
+        page_height_pt=page_h,
+    )
+

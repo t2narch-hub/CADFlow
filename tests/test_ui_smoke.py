@@ -141,7 +141,11 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     win.canvas.two_points_picked.disconnect()
     win.canvas.two_points_picked.connect(lambda d: emitted_dists.append(d))
     win.canvas._pick_pts = [(100.0, 120.0)]
-    win.canvas._snap_index_cache[win.canvas._page.page_id] = None  # pure click test
+    # Test F3 toggles Osnap OFF for pure free-cursor Shift+Click test
+    from PySide6.QtGui import QKeyEvent
+    assert win.canvas._osnap_enabled is True
+    win.canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F3, Qt.KeyboardModifier.NoModifier))
+    assert win.canvas._osnap_enabled is False
     sx2, sy2 = win.canvas._world_to_screen(200.0, 135.0)
     ev_shift_click = QMouseEvent(
         QEvent.Type.MouseButtonPress,
@@ -155,6 +159,8 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     assert len(emitted_dists) == 1
     from app.models import PT_TO_MM
     assert abs(emitted_dists[0] - (100.0 * PT_TO_MM)) < 1e-3
+    win.canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F3, Qt.KeyboardModifier.NoModifier))
+    assert win.canvas._osnap_enabled is True
     win.canvas.two_points_picked.connect(win._on_two_points_picked)
 
     # Test Escape key cancels Pick 2 Points

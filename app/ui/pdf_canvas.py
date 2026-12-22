@@ -34,14 +34,101 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from app.core.geometry_utils import Point2D, SpatialSnapIndex
+from app.core.geometry_utils import Point2D, SnapResult, SpatialVectorSnapIndex
+from app.core.grid_detector import GridDetectionResult, detect_grids_and_scale
 from app.core.hatch_cleaner import (
     clean_single_page_to_bytes,
     make_single_page_thin_lines_bytes,
 )
-from app.core.pdf_analyzer import extract_page_snap_points
+from app.core.pdf_analyzer import PageVectorSnapData, extract_page_vector_snap_data
 from app.core.progress import TaskCancelledError
 from app.models import PT_TO_MM, HatchSettings, PageConfig
+
+
+@dataclass
+class _PageSnapBundle:
+    """Cached per-page Osnap + Grid Detection bundle (kept in 4-page LRU)."""
+
+    snap_data: PageVectorSnapData
+    snap_index: SpatialVectorSnapIndex
+    grid_result: GridDetectionResult
+
+
+class _VectorSnapWorker(QThread):
+    """Background worker indexing full-page vector Osnap + Construction Grid axes."""
+
+    progress = Signal(int, float, str)  # (req_id, fraction, detail)
+    completed = Signal(int, str, object)  # (req_id, page_id, _PageSnapBundle)
+    cancelled = Signal(int)
+    failed = Signal(int, str)
+
+    def __init__(
+        self,
+        req_id: int,
+        page_id: str,
+        pdf_path: str,
+        page_index: int,
+        cancel_event: threading.Event,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._req_id = req_id
+        self._page_id = page_id
+        self._pdf_path = pdf_path
+        self._page_index = page_index
+        self._cancel = cancel_event
+
+    def run(self) -> None:  # noqa: D401
+        def _is_cancelled() -> bool:
+            return self._cancel.is_set()
+
+        def _cb(frac: float, detail: str) -> None:
+            if not self._cancel.is_set():
+                self.progress.emit(self._req_id, frac * 0.72, detail)
+
+        try:
+            snap_data = extract_page_vector_snap_data(
+                self._pdf_path,
+                self._page_index,
+                cancel_check=_is_cancelled,
+                progress_cb=_cb,
+            )
+            if self._cancel.is_set():
+                self.cancelled.emit(self._req_id)
+                return
+
+            self.progress.emit(self._req_id, 0.78, "Detecting construction grids")
+            grid_res = detect_grids_and_scale(
+                self._pdf_path,
+                self._page_index,
+                snap_data=snap_data,
+            )
+            if self._cancel.is_set():
+                self.cancelled.emit(self._req_id)
+                return
+
+            self.progress.emit(self._req_id, 0.90, "Building Osnap spatial grid")
+            snap_index = SpatialVectorSnapIndex(
+                segments=snap_data.segments,
+                circles=snap_data.circles,
+                extra_points=snap_data.extra_points,
+                grid_axes=grid_res.to_grid_axes(),
+                cell_size=24.0,
+            )
+            if self._cancel.is_set():
+                self.cancelled.emit(self._req_id)
+                return
+
+            bundle = _PageSnapBundle(
+                snap_data=snap_data,
+                snap_index=snap_index,
+                grid_result=grid_res,
+            )
+            self.completed.emit(self._req_id, self._page_id, bundle)
+        except TaskCancelledError:
+            self.cancelled.emit(self._req_id)
+        except Exception as exc:
+            self.failed.emit(self._req_id, str(exc))
 
 
 def _render_fitz_page_to_qimage(page: fitz.Page, preview_dpi: int) -> Tuple[QImage, float]:
@@ -251,6 +338,7 @@ class PdfPreviewCanvas(QWidget):
     preview_task_finished = Signal(str, bool, int)  # (kind, was_cached, highlight_count)
     preview_task_cancelled = Signal()
     view_mode_reverted = Signal(str)
+    grid_detection_ready = Signal(str, object)  # (page_id, GridDetectionResult)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -288,8 +376,12 @@ class PdfPreviewCanvas(QWidget):
         self._cleaned_pixmap_cache: OrderedDict[str, Tuple[QPixmap, float]] = OrderedDict()
         self._max_pixmap_cache_bytes: int = 420 * 1024 * 1024  # 420 MB safety budget
 
-        # O(1) SpatialSnapIndex cache per page
-        self._snap_index_cache: Dict[str, SpatialSnapIndex] = {}
+        # 4-page LRU Spatial Vector Osnap + Grid Detection bundle cache
+        self._snap_bundle_cache: OrderedDict[str, _PageSnapBundle] = OrderedDict()
+        self._snap_req_id: int = 0
+        self._snap_worker: Optional[_VectorSnapWorker] = None
+        self._snap_cancel: Optional[threading.Event] = None
+        self._snap_emit_grid_on_done: bool = False
 
         # Tier 3: Pre-cached Highlight Removed rectangles per (page_id, hatch_sig)
         self._highlight_rects_cache: OrderedDict[str, List[Tuple[float, float, float, float]]] = OrderedDict()
@@ -323,12 +415,17 @@ class PdfPreviewCanvas(QWidget):
         self._loupe_timer.setInterval(55)
         self._loupe_timer.timeout.connect(self._render_hq_loupe)
 
-        # Pick 2 Points state (with AutoCAD-style Shift Ortho H/V lock)
+        # Pick 2 Points state (with AutoCAD-style Osnap, F3 toggle & Shift Ortho H/V lock)
         self._pick_active: bool = False
         self._pick_pts: List[Point2D] = []
         self._hover_pt: Optional[Point2D] = None
         self._snapped_pt: Optional[Point2D] = None
+        self._snapped_res: Optional[SnapResult] = None
+        self._osnap_enabled: bool = True
         self._ortho_lock: bool = False
+
+        # Visual preview overlay for detected Construction Grids & matched bay dimensions
+        self._grid_overlay: Optional[GridDetectionResult] = None
 
     def is_pick_active(self) -> bool:
         return self._pick_active
@@ -336,9 +433,26 @@ class PdfPreviewCanvas(QWidget):
     def is_preview_busy(self) -> bool:
         return self._preview_worker is not None and self._preview_worker.isRunning()
 
+    def is_snap_indexing(self) -> bool:
+        return self._snap_worker is not None and self._snap_worker.isRunning()
+
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
         self.resized.emit()
+
+    def _cancel_inflight_snap(self) -> None:
+        """Cancel any active background Osnap/Grid worker cleanly."""
+        self._snap_req_id += 1
+        self._snap_emit_grid_on_done = False
+        if self._snap_cancel is not None:
+            self._snap_cancel.set()
+            self._snap_cancel = None
+        if self._snap_worker is not None:
+            w = self._snap_worker
+            self._snap_worker = None
+            if w.isRunning():
+                self._retired_workers.append(w)
+                w.finished.connect(lambda wk=w: self._drop_retired_worker(wk))
 
     def _cancel_inflight_preview(self, revert_mode: bool = False) -> None:
         """Cancel any active background preview worker without destroying it prematurely."""
@@ -363,7 +477,12 @@ class PdfPreviewCanvas(QWidget):
 
     def cancel_preview_task(self) -> None:
         """Public cancel entry point invoked by the FloatingProgressPill Cancel button."""
+        was_snap = self.is_snap_indexing()
         self._cancel_inflight_preview(revert_mode=True)
+        if was_snap:
+            self._cancel_inflight_snap()
+            self.preview_task_cancelled.emit()
+            self.update()
 
     def _drop_retired_worker(self, worker: QThread) -> None:
         if worker in self._retired_workers:
@@ -372,10 +491,12 @@ class PdfPreviewCanvas(QWidget):
     def close_caches(self) -> None:
         """Cancel background workers and close all cached PyMuPDF document handles cleanly."""
         self._cancel_inflight_preview(revert_mode=False)
+        self._cancel_inflight_snap()
         for w in list(self._retired_workers):
             if w.isRunning():
                 w.wait(3000)
         self._retired_workers.clear()
+        self._snap_bundle_cache.clear()
 
         self._displaylist_cache.clear()
         for doc in self._open_docs.values():
@@ -553,6 +674,8 @@ class PdfPreviewCanvas(QWidget):
         self, page: Optional[PageConfig], camera: Optional[CameraState] = None
     ) -> None:
         self._cancel_inflight_preview(revert_mode=False)
+        self._cancel_inflight_snap()
+        self._grid_overlay = None
         self._page = page
         self._clear_hq_tile()
         self._loupe_hq_image = None
@@ -825,19 +948,165 @@ class PdfPreviewCanvas(QWidget):
             self._reclean_timer.start()
         self.update()
 
+    def set_grid_overlay(self, result: Optional[GridDetectionResult]) -> None:
+        """Display (or clear) visual preview overlay of detected grid lines & bay dims."""
+        self._grid_overlay = result
+        self.update()
+
+    def _get_cached_snap_bundle(self, page_id: str) -> Optional[_PageSnapBundle]:
+        bundle = self._snap_bundle_cache.get(page_id)
+        if bundle is not None:
+            self._snap_bundle_cache.move_to_end(page_id)
+        return bundle
+
+    def _start_snap_worker(self, emit_grid: bool = False) -> None:
+        page = self._page
+        if page is None or page.is_scan:
+            return
+        cached = self._get_cached_snap_bundle(page.page_id)
+        if cached is not None:
+            if emit_grid:
+                self.grid_detection_ready.emit(page.page_id, cached.grid_result)
+            return
+
+        # If a worker is already running for this page, just upgrade emit_grid flag
+        if (
+            self._snap_worker is not None
+            and self._snap_worker.isRunning()
+            and self._snap_worker._page_id == page.page_id
+        ):
+            if emit_grid:
+                self._snap_emit_grid_on_done = True
+            return
+
+        self._cancel_inflight_snap()
+        self._snap_req_id += 1
+        req_id = self._snap_req_id
+        cancel_ev = threading.Event()
+        self._snap_cancel = cancel_ev
+        self._snap_emit_grid_on_done = emit_grid
+
+        if emit_grid or page.vector_count >= 12000:
+            self.preview_task_started.emit(
+                "grid" if emit_grid else "osnap",
+                f"Page {page.page_index + 1}",
+                True,
+            )
+
+        worker = _VectorSnapWorker(
+            req_id=req_id,
+            page_id=page.page_id,
+            pdf_path=page.pdf_path,
+            page_index=page.page_index,
+            cancel_event=cancel_ev,
+            parent=self,
+        )
+        worker.progress.connect(self._on_snap_progress)
+        worker.completed.connect(self._on_snap_completed)
+        worker.cancelled.connect(self._on_snap_cancelled)
+        worker.failed.connect(self._on_snap_failed)
+        self._snap_worker = worker
+        worker.start()
+
+    def _on_snap_progress(self, req_id: int, frac: float, detail: str) -> None:
+        if req_id != self._snap_req_id:
+            return
+        if self._snap_emit_grid_on_done or (
+            self._page is not None and self._page.vector_count >= 12000
+        ):
+            self.preview_task_progress.emit(frac, detail)
+
+    def _on_snap_completed(self, req_id: int, page_id: str, bundle: object) -> None:
+        if req_id != self._snap_req_id:
+            return
+        emit_grid = self._snap_emit_grid_on_done
+        self._snap_worker = None
+        self._snap_cancel = None
+        self._snap_emit_grid_on_done = False
+
+        if isinstance(bundle, _PageSnapBundle):
+            self._snap_bundle_cache[page_id] = bundle
+            self._snap_bundle_cache.move_to_end(page_id)
+            while len(self._snap_bundle_cache) > 4:
+                self._snap_bundle_cache.popitem(last=False)
+
+            if emit_grid or (
+                self._page is not None and self._page.vector_count >= 12000
+            ):
+                self.preview_task_finished.emit(
+                    "grid" if emit_grid else "osnap",
+                    False,
+                    len(bundle.grid_result.grids),
+                )
+
+            if self._page is not None and self._page.page_id == page_id:
+                if self._pick_active and self._hover_pt is not None:
+                    self._update_snap_at(*self._hover_pt)
+                if emit_grid:
+                    self.grid_detection_ready.emit(page_id, bundle.grid_result)
+        self.update()
+
+    def _on_snap_cancelled(self, req_id: int) -> None:
+        if req_id != self._snap_req_id:
+            return
+        self._snap_worker = None
+        self._snap_cancel = None
+        self._snap_emit_grid_on_done = False
+        self.update()
+
+    def _on_snap_failed(self, req_id: int, err: str) -> None:
+        if req_id != self._snap_req_id:
+            return
+        emit_grid = self._snap_emit_grid_on_done
+        self._snap_worker = None
+        self._snap_cancel = None
+        self._snap_emit_grid_on_done = False
+        if emit_grid and self._page is not None:
+            self.preview_task_finished.emit("grid", False, 0)
+            self.grid_detection_ready.emit(self._page.page_id, GridDetectionResult())
+        self.update()
+
+    def request_grid_detection(self) -> None:
+        """Run (or reuse cached) Grid Detection & Consensus Auto-Scale for the active page."""
+        if self._page is None or self._page.is_scan:
+            return
+        cached = self._get_cached_snap_bundle(self._page.page_id)
+        if cached is not None:
+            self.grid_detection_ready.emit(self._page.page_id, cached.grid_result)
+            return
+        self._start_snap_worker(emit_grid=True)
+
+    def _update_snap_at(self, wx: float, wy: float) -> None:
+        """Query local AutoCAD Osnap at world point (wx, wy) in <0.5ms."""
+        if not self._osnap_enabled or self._page is None:
+            self._snapped_res = None
+            self._snapped_pt = None
+            return
+        bundle = self._get_cached_snap_bundle(self._page.page_id)
+        if bundle is None:
+            self._snapped_res = None
+            self._snapped_pt = None
+            return
+        max_r_pt = 15.0 / max(self._zoom, 0.05)
+        ref_pt = self._pick_pts[0] if len(self._pick_pts) == 1 else None
+        res = bundle.snap_index.find_snap(
+            (wx, wy), max_r_pt, ref_pt=ref_pt, enable_nearest=False
+        )
+        self._snapped_res = res
+        self._snapped_pt = res.point if res is not None else None
+
     def start_pick_mode(self) -> None:
         if self._page is None or self._page.is_scan:
             return
         self._pick_active = True
         self._pick_pts = []
         self._snapped_pt = None
+        self._snapped_res = None
         self._ortho_lock = False
         self._loupe_hq_image = None
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setFocus()
-        if self._page.page_id not in self._snap_index_cache:
-            pts = extract_page_snap_points(self._page.pdf_path, self._page.page_index)
-            self._snap_index_cache[self._page.page_id] = SpatialSnapIndex(pts, cell_size=16.0)
+        self._start_snap_worker(emit_grid=False)
         self.pick_step_changed.emit(1)
         self.update()
 
@@ -845,6 +1114,7 @@ class PdfPreviewCanvas(QWidget):
         self._pick_active = False
         self._pick_pts = []
         self._snapped_pt = None
+        self._snapped_res = None
         self._ortho_lock = False
         self._loupe_hq_image = None
         self._loupe_timer.stop()
@@ -1197,7 +1467,11 @@ class PdfPreviewCanvas(QWidget):
                     continue
                 painter.drawRect(QRectF(sx0, sy0, max(sx1 - sx0, 2.0), max(sy1 - sy0, 2.0)))
 
-        # Pick 2 Points overlay + Osnap + Shift Ortho Lock + 60fps Loupe
+        # Construction Grid Detection preview overlay (when Auto-Scale by Grid dialog is open)
+        if self._grid_overlay is not None and self._grid_overlay.grids:
+            self._paint_grid_overlay(painter, self._grid_overlay)
+
+        # Pick 2 Points overlay + AutoCAD Osnap + Shift Ortho Lock + 60fps Loupe
         accent = QColor("#3b84d4" if self._dark_theme else "#2f75c3")
         ortho_color = QColor("#22c55e")
         if self._pick_active:
@@ -1250,14 +1524,142 @@ class PdfPreviewCanvas(QWidget):
                 painter.drawLine(QPointF(ax, 0), QPointF(ax, self.height()))
                 painter.drawLine(QPointF(0, ay), QPointF(self.width(), ay))
 
-                if self._snapped_pt is not None:
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.setPen(QPen(QColor("#22c55e"), 2.2))
-                    painter.drawRect(QRectF(ax - 7, ay - 7, 14, 14))
+                if self._snapped_res is not None:
+                    self._draw_osnap_marker(painter, ax, ay, self._snapped_res.kind)
 
                 self._paint_fast_loupe(painter, pm, page, active_pt, ortho_axis=ortho_axis)
 
         painter.end()
+
+    def _draw_osnap_marker(
+        self, painter: QPainter, x: float, y: float, kind: str, radius: float = 7.0
+    ) -> None:
+        """Draw authentic AutoCAD-style vector Osnap glyph at screen point (x, y)."""
+        painter.save()
+        color = QColor("#10b981") if kind == "GRID" else QColor("#22c55e")
+        painter.setPen(QPen(color, 2.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        r = radius
+
+        if kind == "INT":
+            # AutoCAD Intersection: diagonal cross X
+            painter.drawLine(QPointF(x - r, y - r), QPointF(x + r, y + r))
+            painter.drawLine(QPointF(x - r, y + r), QPointF(x + r, y - r))
+        elif kind == "MID":
+            # AutoCAD Midpoint: equilateral triangle
+            path = QPainterPath()
+            path.moveTo(x, y - r - 1.0)
+            path.lineTo(x + r + 0.5, y + r - 1.0)
+            path.lineTo(x - r - 0.5, y + r - 1.0)
+            path.closeSubpath()
+            painter.drawPath(path)
+        elif kind == "QUA":
+            # AutoCAD Quadrant: diamond
+            path = QPainterPath()
+            path.moveTo(x, y - r - 1.0)
+            path.lineTo(x + r + 1.0, y)
+            path.lineTo(x, y + r + 1.0)
+            path.lineTo(x - r - 1.0, y)
+            path.closeSubpath()
+            painter.drawPath(path)
+        elif kind == "CEN":
+            # AutoCAD Center: circle + small center dot
+            painter.drawEllipse(QPointF(x, y), r, r)
+            painter.setBrush(QBrush(color))
+            painter.drawEllipse(QPointF(x, y), 1.8, 1.8)
+        elif kind == "PER":
+            # AutoCAD Perpendicular: right-angle L with inner corner box
+            painter.drawLine(QPointF(x - r, y - r), QPointF(x - r, y + r))
+            painter.drawLine(QPointF(x - r, y + r), QPointF(x + r, y + r))
+            painter.drawLine(QPointF(x - r, y), QPointF(x, y))
+            painter.drawLine(QPointF(x, y), QPointF(x, y + r))
+        elif kind == "GRID":
+            # Construction Grid Axis lock: diamond + small center square
+            path = QPainterPath()
+            path.moveTo(x, y - r)
+            path.lineTo(x + r, y)
+            path.lineTo(x, y + r)
+            path.lineTo(x - r, y)
+            path.closeSubpath()
+            painter.drawPath(path)
+            painter.drawRect(QRectF(x - 2.5, y - 2.5, 5.0, 5.0))
+        elif kind == "NEA":
+            # AutoCAD Nearest: hourglass
+            path = QPainterPath()
+            path.moveTo(x - r, y - r)
+            path.lineTo(x + r, y - r)
+            path.lineTo(x - r, y + r)
+            path.lineTo(x + r, y + r)
+            path.closeSubpath()
+            painter.drawPath(path)
+        else:
+            # AutoCAD Endpoint: square
+            painter.drawRect(QRectF(x - r, y - r, r * 2.0, r * 2.0))
+        painter.restore()
+
+    def _paint_grid_overlay(
+        self, painter: QPainter, result: GridDetectionResult
+    ) -> None:
+        """Render subtle emerald/cyan guide lines for detected grids and matched bay dims."""
+        painter.save()
+        grid_pen = QPen(QColor(16, 185, 129, 175), 1.4, Qt.PenStyle.DashDotLine)
+        bay_pen = QPen(QColor(34, 197, 94, 225), 2.2, Qt.PenStyle.SolidLine)
+        badge_font = QFont("Consolas", 8)
+        badge_font.setBold(True)
+        painter.setFont(badge_font)
+
+        for g in result.grids:
+            painter.setPen(grid_pen)
+            if g.orientation == "V":
+                sx0, sy0 = self._world_to_screen(g.coord_pt, g.span_min_pt)
+                sx1, sy1 = self._world_to_screen(g.coord_pt, g.span_max_pt)
+            else:
+                sx0, sy0 = self._world_to_screen(g.span_min_pt, g.coord_pt)
+                sx1, sy1 = self._world_to_screen(g.span_max_pt, g.coord_pt)
+            painter.drawLine(QPointF(sx0, sy0), QPointF(sx1, sy1))
+
+            # Draw crisp Grid Tag pill near bubble or start of axis
+            if g.bubble_center is not None:
+                bx, by = self._world_to_screen(*g.bubble_center)
+            else:
+                bx, by = sx0, sy0
+            pill_w = max(28.0, len(g.label) * 7.5 + 12.0)
+            pill = QRectF(bx - pill_w * 0.5, by - 10.0, pill_w, 19.0)
+            painter.setBrush(QBrush(QColor(15, 36, 30, 225)))
+            painter.setPen(QPen(QColor("#10b981"), 1.2))
+            painter.drawRoundedRect(pill, 7, 7)
+            painter.setPen(QColor("#6ee7b7"))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, g.label)
+
+        # Draw matched bay spans + dimension badges
+        for bay in result.bays:
+            painter.setPen(bay_pen)
+            if bay.orientation == "V":
+                y_w = bay.dim_pos_pt[1]
+                ax, ay = self._world_to_screen(bay.coord_a_pt, y_w)
+                bx, by = self._world_to_screen(bay.coord_b_pt, y_w)
+            else:
+                x_w = bay.dim_pos_pt[0]
+                ax, ay = self._world_to_screen(x_w, bay.coord_a_pt)
+                bx, by = self._world_to_screen(x_w, bay.coord_b_pt)
+            painter.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            painter.setBrush(QBrush(QColor("#22c55e")))
+            painter.setPen(QPen(Qt.GlobalColor.white, 1.2))
+            painter.drawEllipse(QPointF(ax, ay), 3.8, 3.8)
+            painter.drawEllipse(QPointF(bx, by), 3.8, 3.8)
+
+            mx = 0.5 * (ax + bx)
+            my = 0.5 * (ay + by)
+            tag = f"{bay.grid_a}↔{bay.grid_b}: {bay.raw_text}"
+            tw = max(72.0, len(tag) * 6.5 + 14.0)
+            rect = QRectF(mx - tw * 0.5, my - 22.0, tw, 18.0)
+            painter.setBrush(QBrush(QColor(20, 42, 30, 235)))
+            painter.setPen(QPen(QColor("#22c55e"), 1.2))
+            painter.drawRoundedRect(rect, 6, 6)
+            painter.setPen(QColor("#86efac"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, tag)
+
+        painter.restore()
 
     def _paint_fast_loupe(
         self,
@@ -1276,7 +1678,8 @@ class PdfPreviewCanvas(QWidget):
             return
 
         accent = QColor("#3b84d4" if self._dark_theme else "#2f75c3")
-        ring_color = QColor("#22c55e") if ortho_axis is not None else accent
+        snapped = self._snapped_res is not None
+        ring_color = QColor("#22c55e") if (ortho_axis is not None or snapped) else accent
         loupe_rect = QRectF(lx, ly, size, size)
         painter.save()
 
@@ -1330,42 +1733,52 @@ class PdfPreviewCanvas(QWidget):
                     QRectF(px - hw, py - hh, hw * 2, hh * 2),
                 )
 
-        # Loupe crosshair & Osnap square
+        # Loupe crosshair & authentic AutoCAD Osnap symbol
         cx = lx + size / 2.0
         cy = ly + size / 2.0
-        color = QColor("#22c55e") if (self._snapped_pt is not None or ortho_axis is not None) else accent
+        color = QColor("#22c55e") if (snapped or ortho_axis is not None) else accent
         painter.setPen(QPen(color, 1.2))
         painter.drawLine(QPointF(cx, ly), QPointF(cx, ly + size))
         painter.drawLine(QPointF(lx, cy), QPointF(lx + size, cy))
-        if self._snapped_pt is not None:
-            painter.setPen(QPen(QColor("#22c55e"), 2.0))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(QRectF(cx - 7, cy - 7, 14, 14))
+        if self._snapped_res is not None:
+            self._draw_osnap_marker(painter, cx, cy, self._snapped_res.kind, radius=7.0)
 
         painter.restore()
 
-        # Loupe ring + OSNAP / ORTHO badge
+        # Loupe ring + OSNAP / GRID / ORTHO badge
         painter.setPen(QPen(ring_color, 2.2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(loupe_rect)
 
-        if ortho_axis is not None and self._snapped_pt is not None:
-            badge_text = f"ORTHO {ortho_axis} · OSNAP"
+        if self.is_snap_indexing():
+            badge_text = "INDEXING OSNAP…"
+        elif not self._osnap_enabled:
+            badge_text = f"ORTHO {ortho_axis} · F3 OFF" if ortho_axis else "OSNAP OFF (F3)"
+        elif self._snapped_res is not None:
+            k = self._snapped_res.kind
+            lbl = self._snapped_res.label
+            if ortho_axis is not None:
+                tag = f"{lbl}" if (k == "GRID" and lbl) else k
+                badge_text = f"ORTHO {ortho_axis} · {tag}"
+            elif k == "GRID" and lbl:
+                badge_text = f"GRID: {lbl}"
+            elif lbl:
+                badge_text = f"{k} · {lbl}"
+            else:
+                badge_text = f"OSNAP: {k}"
         elif ortho_axis is not None:
             badge_text = f"ORTHO {ortho_axis} (SHIFT)"
-        elif self._snapped_pt is not None:
-            badge_text = "OSNAP: LOCKED"
         else:
             badge_text = "FREE CURSOR"
 
         badge_rect = QRectF(lx + 4, ly + size + 6, size - 8, 20)
         painter.setBrush(QBrush(QColor(51, 55, 61, 235)))
-        painter.setPen(QPen(QColor("#22c55e") if ortho_axis is not None else QColor("#525964"), 1))
+        painter.setPen(QPen(QColor("#22c55e") if (snapped or ortho_axis is not None) else QColor("#525964"), 1))
         painter.drawRoundedRect(badge_rect, 8, 8)
         painter.setPen(
             QColor("#34d399")
-            if (self._snapped_pt is not None or ortho_axis is not None)
-            else QColor("#cbd5e1")
+            if (snapped or ortho_axis is not None)
+            else (QColor("#fbbf24") if not self._osnap_enabled else QColor("#cbd5e1"))
         )
         font = QFont("Consolas", 8)
         font.setBold(True)
@@ -1376,6 +1789,15 @@ class PdfPreviewCanvas(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Escape and self._pick_active:
             self.cancel_pick_mode(emit=True)
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_F3 and self._pick_active:
+            self._osnap_enabled = not self._osnap_enabled
+            if self._hover_pt is not None:
+                self._update_snap_at(*self._hover_pt)
+            self._loupe_hq_image = None
+            self._loupe_timer.start()
+            self.update()
             event.accept()
             return
         if event.key() == Qt.Key.Key_Shift and self._pick_active:
@@ -1446,13 +1868,7 @@ class PdfPreviewCanvas(QWidget):
                 self._ortho_lock = bool(
                     event.modifiers() & Qt.KeyboardModifier.ShiftModifier
                 )
-                snap_idx = self._snap_index_cache.get(self._page.page_id)
-                max_r_pt = 14.0 / max(self._zoom, 0.05)
-                self._snapped_pt = (
-                    snap_idx.find_nearest((wx, wy), max_r_pt)
-                    if snap_idx is not None
-                    else None
-                )
+                self._update_snap_at(wx, wy)
                 resolved_pt, _ = self._resolve_active_pick_point()
                 pt = resolved_pt or (wx, wy)
                 self._pick_pts.append(pt)
@@ -1490,11 +1906,7 @@ class PdfPreviewCanvas(QWidget):
             self._ortho_lock = bool(
                 event.modifiers() & Qt.KeyboardModifier.ShiftModifier
             )
-            snap_idx = self._snap_index_cache.get(self._page.page_id)
-            max_r_pt = 14.0 / max(self._zoom, 0.05)
-            self._snapped_pt = (
-                snap_idx.find_nearest((wx, wy), max_r_pt) if snap_idx is not None else None
-            )
+            self._update_snap_at(wx, wy)
             active_pt, _ = self._resolve_active_pick_point()
             emit_x, emit_y = active_pt if active_pt is not None else (wx, wy)
             pt_to_cad = self._page.scale.pdf_pt_to_cad_units()

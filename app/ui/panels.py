@@ -132,6 +132,139 @@ class PickScaleDialog(QDialog):
         self.accept()
 
 
+class GridAutoScaleDialog(QDialog):
+    """Confirmation modal showing detected Construction Grids & matched bay scales."""
+
+    def __init__(
+        self,
+        result,
+        lang: str = "en",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._lang = lang
+        self._result = result
+        self.selected_scale: Optional[float] = None
+        self.pick_2_points_requested: bool = False
+
+        self.setWindowTitle(tr(lang, "grid_dlg_title"))
+        self.setMinimumWidth(440)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+        lay.setContentsMargins(18, 16, 18, 16)
+
+        has_scale = result.recommended_scale is not None and result.consensus_bays > 0
+        if has_scale:
+            ratio = float(result.recommended_scale)
+            nearest = float(result.nearest_standard_scale or ratio)
+            lbl_sum = QLabel(
+                tr(
+                    lang,
+                    "grid_dlg_summary",
+                    grids=len(result.grids),
+                    matched=result.consensus_bays,
+                    total=max(result.total_adjacent_bays, result.consensus_bays),
+                )
+            )
+            lbl_sum.setWordWrap(True)
+            lbl_sum.setStyleSheet("font-weight: 600;")
+            lay.addWidget(lbl_sum)
+
+            # Show matched bays cleanly in a compact monospace box
+            lines: List[str] = []
+            for bay in result.bays[:6]:
+                lines.append(
+                    f"  {bay.grid_a} ↔ {bay.grid_b}   |   {bay.raw_text} ({bay.dim_value_mm:.0f} mm)"
+                    f"   |   {bay.paper_dist_mm:.2f} mm  →  1 : {bay.implied_scale:.2f}"
+                )
+            if len(result.bays) > 6:
+                lines.append(f"  … +{len(result.bays) - 6} more")
+            bay_box = QLabel("\n".join(lines))
+            bay_box.setObjectName("monoValue")
+            bay_box.setWordWrap(False)
+            bay_box.setStyleSheet(
+                "font-family: Consolas, monospace; font-size: 11px; "
+                "padding: 8px 10px; border-radius: 6px; background: rgba(127,127,127,0.10);"
+            )
+            lay.addWidget(bay_box)
+
+            note_txt = (
+                tr(lang, "grid_dlg_fit_note")
+                if result.is_fit_to_page
+                else tr(
+                    lang,
+                    "grid_dlg_std_note",
+                    nearest=int(round(nearest)),
+                    conf=int(round(result.confidence * 100)),
+                )
+            )
+            lbl_note = QLabel(note_txt)
+            lbl_note.setObjectName("mutedLabel")
+            lbl_note.setWordWrap(True)
+            lay.addWidget(lbl_note)
+
+            btn_row = QHBoxLayout()
+            btn_pick = QPushButton(tr(lang, "grid_dlg_pick_btn"))
+            btn_pick.clicked.connect(self._on_pick_instead)
+            btn_row.addWidget(btn_pick)
+            btn_row.addStretch()
+
+            btn_std = QPushButton(
+                tr(lang, "use_nearest_scale", nearest=int(round(nearest)))
+            )
+            btn_std.clicked.connect(lambda: self._accept_scale(nearest))
+
+            btn_exact = QPushButton(
+                f"{tr(lang, 'apply_scale')} (1:{ratio:.2f})"
+            )
+            btn_exact.clicked.connect(lambda: self._accept_scale(round(ratio, 4)))
+
+            if result.is_fit_to_page:
+                btn_exact.setObjectName("primaryBtn")
+                btn_row.addWidget(btn_std)
+                btn_row.addWidget(btn_exact)
+            else:
+                btn_std.setObjectName("primaryBtn")
+                btn_row.addWidget(btn_exact)
+                btn_row.addWidget(btn_std)
+            lay.addLayout(btn_row)
+        else:
+            msg = (
+                tr(lang, "grid_dlg_no_dim", grids=len(result.grids))
+                if result.grids
+                else tr(lang, "grid_dlg_no_grid")
+            )
+            lbl_msg = QLabel(msg)
+            lbl_msg.setWordWrap(True)
+            lbl_msg.setStyleSheet("font-weight: 600;")
+            lay.addWidget(lbl_msg)
+
+            lbl_tip = QLabel(tr(lang, "grid_dlg_pick_tip"))
+            lbl_tip.setObjectName("mutedLabel")
+            lbl_tip.setWordWrap(True)
+            lay.addWidget(lbl_tip)
+
+            btn_row = QHBoxLayout()
+            btn_row.addStretch()
+            btn_cancel = QPushButton(tr(lang, "task_cancel"))
+            btn_cancel.clicked.connect(self.reject)
+            btn_pick = QPushButton(tr(lang, "grid_dlg_pick_btn"))
+            btn_pick.setObjectName("primaryBtn")
+            btn_pick.clicked.connect(self._on_pick_instead)
+            btn_row.addWidget(btn_cancel)
+            btn_row.addWidget(btn_pick)
+            lay.addLayout(btn_row)
+
+    def _accept_scale(self, scale: float) -> None:
+        self.selected_scale = float(scale)
+        self.accept()
+
+    def _on_pick_instead(self) -> None:
+        self.pick_2_points_requested = True
+        self.reject()
+
+
 class FilesPagesPanel(QFrame):
     """Left sidebar showing loaded PDFs, pages, scan badges, selection checkboxes, and open-tab dots."""
 
@@ -350,6 +483,7 @@ class InspectorPanel(QFrame):
     thin_lines_toggled = Signal(bool)
     scale_changed = Signal()
     pick_2_points_clicked = Signal()
+    auto_scale_grid_clicked = Signal()
     apply_scale_all_clicked = Signal()
     apply_hatch_all_clicked = Signal()
     export_clicked = Signal()
@@ -571,6 +705,11 @@ class InspectorPanel(QFrame):
         pick_row.addWidget(self.btn_apply_scale_all)
         c2.addLayout(pick_row)
 
+        self.btn_auto_grid = QPushButton()
+        self.btn_auto_grid.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_auto_grid.clicked.connect(self.auto_scale_grid_clicked.emit)
+        c2.addWidget(self.btn_auto_grid)
+
         body_layout.addWidget(card2)
 
         # ---- CARD 3: EXPORT OUTPUT ----
@@ -700,6 +839,8 @@ class InspectorPanel(QFrame):
         self.lbl_preset.setText(tr(lang, "preset_scale"))
         self.lbl_ratio.setText(tr(lang, "factor_ratio"))
         self.set_pick_active(bool(self.btn_pick2.property("active")))
+        self.btn_auto_grid.setText(tr(lang, "auto_scale_grid"))
+        self.btn_auto_grid.setToolTip(tr(lang, "auto_scale_grid_tip"))
         self.btn_apply_scale_all.setText(tr(lang, "apply_all_pages"))
         self.lbl_sec_export.setText(tr(lang, "sec_export"))
         self.chk_export_pdf.setText(tr(lang, "export_clean_pdf"))

@@ -53,7 +53,12 @@ from app.core.updater import (
 )
 from app.i18n import tr
 from app.models import ExportOptions, ExportPageReport, PageConfig
-from app.ui.panels import FilesPagesPanel, InspectorPanel, PickScaleDialog
+from app.ui.panels import (
+    FilesPagesPanel,
+    GridAutoScaleDialog,
+    InspectorPanel,
+    PickScaleDialog,
+)
 from app.ui.pdf_canvas import CameraState, PdfPreviewCanvas
 from app.ui.progress_widgets import FloatingProgressPill, StatusBarProgressWidget
 from app.ui.theme import asset_path, build_palette, build_stylesheet
@@ -380,6 +385,7 @@ class MainWindow(QMainWindow):
         self.canvas.preview_task_finished.connect(self._on_preview_task_finished)
         self.canvas.preview_task_cancelled.connect(self._on_preview_task_cancelled)
         self.canvas.view_mode_reverted.connect(self._on_view_mode_reverted)
+        self.canvas.grid_detection_ready.connect(self._on_grid_detection_ready)
 
         self.progress_pill = FloatingProgressPill(self.canvas)
         self.progress_pill.cancel_requested.connect(self._cancel_active_task)
@@ -454,6 +460,7 @@ class MainWindow(QMainWindow):
         self.inspector.thin_lines_toggled.connect(self._on_thin_lines_toggled)
         self.inspector.scale_changed.connect(self._on_scale_changed)
         self.inspector.pick_2_points_clicked.connect(self._toggle_pick_mode)
+        self.inspector.auto_scale_grid_clicked.connect(self._on_auto_scale_grid)
         self.inspector.apply_scale_all_clicked.connect(self._apply_scale_to_all)
         self.inspector.apply_hatch_all_clicked.connect(self._apply_hatch_to_all)
         self.inspector.export_clicked.connect(self._start_export)
@@ -1063,6 +1070,31 @@ class MainWindow(QMainWindow):
         else:
             self._cancel_pick_mode()
 
+    def _on_auto_scale_grid(self) -> None:
+        pc = self._active_page()
+        if pc is None or pc.is_scan:
+            return
+        if self.canvas.is_pick_active():
+            self._cancel_pick_mode()
+        self.canvas.request_grid_detection()
+
+    def _on_grid_detection_ready(self, page_id: str, result) -> None:
+        pc = self._active_page()
+        if pc is None or pc.page_id != page_id:
+            return
+        self.canvas.set_grid_overlay(result if result.grids else None)
+        dlg = GridAutoScaleDialog(result=result, lang=self._lang, parent=self)
+        accepted = dlg.exec() == GridAutoScaleDialog.DialogCode.Accepted
+        self.canvas.set_grid_overlay(None)
+        if accepted and dlg.selected_scale:
+            pc.scale.scale_denominator = dlg.selected_scale
+            pc.scale.calibrated_by_2pt = True
+            self.inspector.bind_page(pc)
+            self._on_scale_changed()
+        elif dlg.pick_2_points_requested:
+            self.inspector.set_pick_active(True)
+            self.canvas.start_pick_mode()
+
     def _on_cursor_moved(self, cad_x: float, cad_y: float) -> None:
         pc = self._active_page()
         if pc is None:
@@ -1252,6 +1284,10 @@ class MainWindow(QMainWindow):
             return (tr(self._lang, "task_thin_on"), "Thin Lines")
         if kind == "thin_off":
             return (tr(self._lang, "task_thin_off"), "Lineweights")
+        if kind == "osnap":
+            return (tr(self._lang, "task_osnap_index"), "Osnap")
+        if kind == "grid":
+            return (tr(self._lang, "task_grid_detect"), "Grid")
         return (tr(self._lang, "task_view_original"), tr(self._lang, "view_original"))
 
     def _on_preview_task_started(self, kind: str, detail: str, cancellable: bool) -> None:
@@ -1296,6 +1332,14 @@ class MainWindow(QMainWindow):
             title = "Thin Lines OFF"
             detail = tr(self._lang, "task_ready_thin_off", dpi=dpi)
             short = "Thin Lines OFF"
+        elif kind == "osnap":
+            title = "Osnap"
+            detail = tr(self._lang, "task_ready_osnap", count=highlight_count)
+            short = "Osnap Ready"
+        elif kind == "grid":
+            title = "Grid"
+            detail = tr(self._lang, "task_ready_grid", count=highlight_count)
+            short = f"Grid ({highlight_count})"
         else:
             title = tr(self._lang, "view_original")
             detail = tr(
