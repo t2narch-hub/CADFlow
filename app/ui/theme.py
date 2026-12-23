@@ -333,34 +333,13 @@ def build_stylesheet(dark: bool = False) -> str:
         border: 1px solid transparent;
         border-radius: 6px;
         padding: 0px;
-        font-size: 11px;
-        font-weight: 700;
     }}
     QPushButton#tabCloseBtn:hover {{
-        background-color: {'#4b5668' if dark else '#dbeafe'};
-        color: {'#ffffff' if dark else p['primary']};
-        border: 1px solid {p['primary']};
-    }}
-    QPushButton#tabCloseBtn:pressed {{
-        background-color: {p['primary']};
-        color: {p['primary_fg']};
-        border: 1px solid {p['primary']};
-    }}
-    QPushButton#sidebarCloseBtn {{
-        background-color: transparent;
-        color: {p['muted']};
-        border: 1px solid transparent;
-        border-radius: 6px;
-        padding: 0px;
-        font-size: 11px;
-        font-weight: 700;
-    }}
-    QPushButton#sidebarCloseBtn:hover {{
         background-color: {'rgba(239, 68, 68, 0.22)' if dark else '#fee2e2'};
         color: {'#f87171' if dark else '#dc2626'};
         border: 1px solid {'rgba(248, 113, 113, 0.55)' if dark else '#fca5a5'};
     }}
-    QPushButton#sidebarCloseBtn:pressed {{
+    QPushButton#tabCloseBtn:pressed {{
         background-color: #dc2626;
         color: #ffffff;
         border: 1px solid #dc2626;

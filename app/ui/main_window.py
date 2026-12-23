@@ -54,6 +54,7 @@ from app.core.updater import (
 from app.i18n import tr
 from app.models import ExportOptions, ExportPageReport, PageConfig
 from app.ui.panels import (
+    CloseIconButton,
     FilesPagesPanel,
     GridAutoScaleDialog,
     InspectorPanel,
@@ -849,10 +850,7 @@ class MainWindow(QMainWindow):
         wl = QHBoxLayout(wrap)
         wl.setContentsMargins(6, 0, 4, 0)
         wl.setSpacing(0)
-        btn = QPushButton("✕")
-        btn.setObjectName("tabCloseBtn")
-        btn.setFixedSize(20, 20)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn = CloseIconButton(object_name="tabCloseBtn")
         btn.setToolTip(tr(self._lang, "close_tab_tip"))
         btn.clicked.connect(lambda _=False, pid=page_id: self._close_tab_by_id(pid))
         wl.addWidget(btn)

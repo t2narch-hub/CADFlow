@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from PySide6.QtCore import QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtCore import QEvent, QModelIndex, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -15,14 +15,18 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMenu,
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QToolTip,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -292,6 +296,199 @@ class GridAutoScaleDialog(QDialog):
         self.reject()
 
 
+_ROLE_PAGE_ID = Qt.ItemDataRole.UserRole
+_ROLE_PDF_PATH = Qt.ItemDataRole.UserRole + 1
+_ROLE_IS_FILE_HEADER = Qt.ItemDataRole.UserRole + 2
+_ROLE_SHOW_PAGE_CLOSE = Qt.ItemDataRole.UserRole + 3
+
+
+def _is_dark_widget(widget: Optional[QWidget]) -> bool:
+    if widget is None:
+        return False
+    return widget.palette().color(QPalette.ColorRole.Window).lightness() < 128
+
+
+def _paint_close_glyph(
+    painter: QPainter,
+    rect: QRectF,
+    *,
+    dark: bool,
+    hovered: bool,
+    pressed: bool,
+    paint_pill: bool = False,
+) -> None:
+    """Paint the unified 20x20 rounded close pill + mathematically centered vector ✕."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    if paint_pill and (hovered or pressed):
+        if pressed:
+            bg = QColor("#dc2626")
+            bd = QColor("#dc2626")
+        elif dark:
+            bg = QColor(239, 68, 68, 56)
+            bd = QColor(248, 113, 113, 140)
+        else:
+            bg = QColor("#fee2e2")
+            bd = QColor("#fca5a5")
+        painter.setBrush(bg)
+        painter.setPen(QPen(bd, 1.0))
+        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0)
+
+    if pressed:
+        stroke = QColor("#ffffff")
+    elif hovered:
+        stroke = QColor("#f87171") if dark else QColor("#dc2626")
+    else:
+        stroke = QColor("#b8c0cc") if dark else QColor("#647082")
+
+    pen = QPen(stroke, 1.75)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    cx = rect.center().x()
+    cy = rect.center().y()
+    r = 3.6
+    painter.drawLine(QPointF(cx - r, cy - r), QPointF(cx + r, cy + r))
+    painter.drawLine(QPointF(cx + r, cy - r), QPointF(cx - r, cy + r))
+    painter.restore()
+
+
+class CloseIconButton(QPushButton):
+    """Crisp 20x20 vector ✕ button shared identically by top tabs and sidebar file rows."""
+
+    def __init__(
+        self, object_name: str = "sidebarCloseBtn", parent: Optional[QWidget] = None
+    ) -> None:
+        super().__init__("", parent)
+        self.setObjectName(object_name)
+        self.setFixedSize(20, 20)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        _paint_close_glyph(
+            painter,
+            QRectF(self.rect()),
+            dark=_is_dark_widget(self),
+            hovered=self.underMouse(),
+            pressed=self.isDown(),
+            paint_pill=False,  # QSS paints the exact rounded hover/pressed pill
+        )
+
+
+class _SidebarTreeDelegate(QStyledItemDelegate):
+    """Single-column delegate: paints seamless rounded file-header pills and synchronized
+    20x20 red-hover vector ✕ close buttons on both PDF file rows and multi-page rows."""
+
+    def __init__(self, tree: QTreeWidget) -> None:
+        super().__init__(tree)
+        self._tree = tree
+        self.hovered_close_index: Optional[QModelIndex] = None
+        self.pressed_close_index: Optional[QModelIndex] = None
+
+    @staticmethod
+    def close_button_rect(item_rect: QRect) -> QRect:
+        size = 20
+        x = item_rect.right() - size - 6
+        y = item_rect.y() + (item_rect.height() - size) // 2
+        return QRect(x, y, size, size)
+
+    def sizeHint(
+        self, option: QStyleOptionViewItem, index: QModelIndex
+    ) -> QSize:
+        if index.data(_ROLE_IS_FILE_HEADER):
+            return QSize(option.rect.width(), 34)
+        base = super().sizeHint(option, index)
+        return QSize(base.width(), max(base.height(), 28))
+
+    def paint(
+        self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex
+    ) -> None:
+        dark = _is_dark_widget(self._tree)
+        hovered_close = (
+            self.hovered_close_index is not None and self.hovered_close_index == index
+        )
+        pressed_close = (
+            self.pressed_close_index is not None and self.pressed_close_index == index
+        )
+
+        if index.data(_ROLE_IS_FILE_HEADER):
+            # Paint one unified full-width rounded pill (no setItemWidget clipping!)
+            pill_rect = QRectF(option.rect).adjusted(2.0, 2.0, -2.0, -2.0)
+            close_rect = self.close_button_rect(option.rect)
+
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            bg = QColor("#454b54") if dark else QColor("#eceff4")
+            fg = QColor("#f3f5f8") if dark else QColor("#181c24")
+            painter.setBrush(bg)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(pill_rect, 8.0, 8.0)
+
+            font = painter.font()
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(fg)
+            text_left = int(pill_rect.left()) + 10
+            text_right = close_rect.left() - 6
+            text_rect = QRect(
+                text_left,
+                int(pill_rect.top()),
+                max(16, text_right - text_left),
+                int(pill_rect.height()),
+            )
+            title = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+            elided = painter.fontMetrics().elidedText(
+                title, Qt.TextElideMode.ElideRight, text_rect.width()
+            )
+            painter.drawText(
+                text_rect,
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                elided,
+            )
+            painter.restore()
+
+            _paint_close_glyph(
+                painter,
+                QRectF(close_rect),
+                dark=dark,
+                hovered=hovered_close,
+                pressed=pressed_close,
+                paint_pill=True,
+            )
+            return
+
+        if not index.data(_ROLE_SHOW_PAGE_CLOSE):
+            super().paint(painter, option, index)
+            return
+
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        close_rect = self.close_button_rect(opt.rect)
+
+        # Elide text cleanly before the right-pinned 20x20 close button
+        widget = opt.widget
+        style = widget.style() if widget is not None else self._tree.style()
+        text_rect = style.subElementRect(
+            QStyle.SubElement.SE_ItemViewItemText, opt, widget
+        )
+        avail_w = max(16, close_rect.left() - text_rect.left() - 6)
+        opt.text = opt.fontMetrics.elidedText(
+            opt.text, Qt.TextElideMode.ElideRight, avail_w
+        )
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
+
+        _paint_close_glyph(
+            painter,
+            QRectF(close_rect),
+            dark=dark,
+            hovered=hovered_close,
+            pressed=pressed_close,
+            paint_pill=True,
+        )
+
+
 class FilesPagesPanel(QFrame):
     """Left sidebar showing loaded PDFs, pages, scan badges, checkboxes, and full-close buttons."""
 
@@ -311,8 +508,6 @@ class FilesPagesPanel(QFrame):
         self._pages: List[PageConfig] = []
         self._pages_by_id: Dict[str, PageConfig] = {}
         self._items_by_id: Dict[str, QTreeWidgetItem] = {}
-        self._file_close_btns: List[QPushButton] = []
-        self._page_close_btns: List[QPushButton] = []
         self._structure_key: Tuple[str, ...] = ()
         self._building = False
         self._suppress_click_pid: Optional[str] = None
@@ -332,9 +527,9 @@ class FilesPagesPanel(QFrame):
         hdr.addWidget(self.lbl_count)
         layout.addLayout(hdr)
 
-        # 2-column tree: Col 0 = stretchable filename/page, Col 1 = right-pinned ✕ close button
+        # Unified single-column tree (no split-pill seam, no clipping)
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(2)
+        self.tree.setColumnCount(1)
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(12)
         self.tree.setRootIsDecorated(False)
@@ -342,11 +537,11 @@ class FilesPagesPanel(QFrame):
         self.tree.setExpandsOnDoubleClick(False)
         self.tree.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        hdr_view = self.tree.header()
-        hdr_view.setStretchLastSection(False)
-        hdr_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        self.tree.setColumnWidth(1, 28)
+        self.tree.setMouseTracking(True)
+        self.tree.viewport().setMouseTracking(True)
+        self._delegate = _SidebarTreeDelegate(self.tree)
+        self.tree.setItemDelegate(self._delegate)
+        self.tree.viewport().installEventFilter(self)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
         self.tree.itemClicked.connect(self._on_item_clicked)
@@ -391,12 +586,6 @@ class FilesPagesPanel(QFrame):
         self.btn_close_all.setText(tr(lang, "close_all_files"))
         self.btn_close_all.setToolTip(tr(lang, "close_all_tip"))
         self.lbl_drop.setText(tr(lang, "drop_hint"))
-        ftip = tr(lang, "close_file_tip")
-        ptip = tr(lang, "close_page_tip")
-        for b in self._file_close_btns:
-            b.setToolTip(ftip)
-        for b in self._page_close_btns:
-            b.setToolTip(ptip)
 
     @staticmethod
     def _format_page_label(p: PageConfig, open_tab_ids: Set[str]) -> str:
@@ -407,25 +596,98 @@ class FilesPagesPanel(QFrame):
             f"({p.width_mm:.0f}×{p.height_mm:.0f}){scan_tag}"
         )
 
-    def _make_close_cell(
-        self, tooltip: str, on_click, track_list: List[QPushButton]
-    ) -> QWidget:
-        wrap = QWidget()
-        wrap.setStyleSheet("background: transparent;")
-        wl = QHBoxLayout(wrap)
-        wl.setContentsMargins(0, 0, 2, 0)
-        wl.setSpacing(0)
-        wl.addStretch()
-        btn = QPushButton("✕")
-        btn.setObjectName("sidebarCloseBtn")
-        btn.setFixedSize(20, 20)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setToolTip(tooltip)
-        # Defer emission to next event-loop tick so QTreeWidget is never mutated inside a child click!
-        btn.clicked.connect(lambda _=False, cb=on_click: QTimer.singleShot(0, cb))
-        wl.addWidget(btn)
-        track_list.append(btn)
-        return wrap
+    def _hit_close_index(self, pos) -> Optional[QModelIndex]:
+        idx = self.tree.indexAt(pos)
+        if not idx.isValid():
+            return None
+        if not (idx.data(_ROLE_IS_FILE_HEADER) or idx.data(_ROLE_SHOW_PAGE_CLOSE)):
+            return None
+        rect = self.tree.visualRect(idx)
+        if self._delegate.close_button_rect(rect).contains(pos):
+            return idx
+        return None
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.tree.viewport():
+            etype = event.type()
+            if etype == QEvent.Type.MouseMove:
+                pos = event.position().toPoint()
+                hit = self._hit_close_index(pos)
+                if hit != self._delegate.hovered_close_index:
+                    self._delegate.hovered_close_index = hit
+                    self.tree.viewport().setCursor(
+                        Qt.CursorShape.PointingHandCursor
+                        if hit is not None
+                        else Qt.CursorShape.ArrowCursor
+                    )
+                    self.tree.viewport().update()
+                return False
+            if etype == QEvent.Type.Leave:
+                if (
+                    self._delegate.hovered_close_index is not None
+                    or self._delegate.pressed_close_index is not None
+                ):
+                    self._delegate.hovered_close_index = None
+                    self._delegate.pressed_close_index = None
+                    self.tree.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+                    self.tree.viewport().update()
+                return False
+            if etype == QEvent.Type.ToolTip:
+                pos = event.pos()
+                hit = self._hit_close_index(pos)
+                if hit is not None:
+                    tip_key = (
+                        "close_file_tip"
+                        if hit.data(_ROLE_IS_FILE_HEADER)
+                        else "close_page_tip"
+                    )
+                    QToolTip.showText(
+                        event.globalPos(),
+                        tr(self._lang, tip_key),
+                        self.tree.viewport(),
+                    )
+                    return True
+                return False
+            if (
+                etype == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                pos = event.position().toPoint()
+                hit = self._hit_close_index(pos)
+                if hit is not None:
+                    self._delegate.pressed_close_index = hit
+                    self.tree.viewport().update()
+                    return True  # Consume so item isn't selected/toggled
+            if (
+                etype == QEvent.Type.MouseButtonRelease
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                pressed = self._delegate.pressed_close_index
+                if pressed is not None:
+                    self._delegate.pressed_close_index = None
+                    self._delegate.hovered_close_index = None
+                    self.tree.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+                    self.tree.viewport().update()
+                    pos = event.position().toPoint()
+                    hit = self._hit_close_index(pos)
+                    if hit is not None and hit == pressed:
+                        if hit.data(_ROLE_IS_FILE_HEADER):
+                            pdf_path = hit.data(_ROLE_PDF_PATH)
+                            if pdf_path:
+                                QTimer.singleShot(
+                                    0,
+                                    lambda f_path=pdf_path: self.file_close_requested.emit(
+                                        f_path
+                                    ),
+                                )
+                        else:
+                            pid = hit.data(_ROLE_PAGE_ID)
+                            if pid:
+                                QTimer.singleShot(
+                                    0, lambda p_id=pid: self.page_close_requested.emit(p_id)
+                                )
+                    return True
+        return super().eventFilter(obj, event)
 
     def _update_count_label(self) -> None:
         selected_count = sum(1 for p in self._pages if p.selected)
@@ -457,41 +719,31 @@ class FilesPagesPanel(QFrame):
 
             if new_key != self._structure_key:
                 # Loaded file/page set changed: build tree structure fresh
+                self._delegate.hovered_close_index = None
+                self._delegate.pressed_close_index = None
                 self.tree.clear()
                 self._items_by_id.clear()
-                self._file_close_btns.clear()
-                self._page_close_btns.clear()
                 self._structure_key = new_key
 
                 grouped: Dict[str, List[PageConfig]] = {}
                 for p in self._pages:
                     grouped.setdefault(p.pdf_path, []).append(p)
 
-                ftip = tr(self._lang, "close_file_tip")
-                ptip = tr(self._lang, "close_page_tip")
-
                 for pdf_path, file_pages in grouped.items():
-                    file_item = QTreeWidgetItem([Path(pdf_path).name, ""])
-                    file_item.setData(0, Qt.ItemDataRole.UserRole + 1, pdf_path)
-                    file_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    file_item = QTreeWidgetItem([Path(pdf_path).name])
+                    file_item.setData(0, _ROLE_PDF_PATH, pdf_path)
+                    file_item.setData(0, _ROLE_IS_FILE_HEADER, True)
                     file_item.setToolTip(0, pdf_path)
+                    file_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                     self.tree.addTopLevelItem(file_item)
-                    self.tree.setItemWidget(
-                        file_item,
-                        1,
-                        self._make_close_cell(
-                            ftip,
-                            lambda path=pdf_path: self.file_close_requested.emit(path),
-                            self._file_close_btns,
-                        ),
-                    )
 
                     multi_page_file = len(file_pages) > 1
                     for p in file_pages:
                         lbl = self._format_page_label(p, open_tab_ids)
-                        child = QTreeWidgetItem([lbl, ""])
-                        child.setData(0, Qt.ItemDataRole.UserRole, p.page_id)
-                        child.setData(0, Qt.ItemDataRole.UserRole + 1, pdf_path)
+                        child = QTreeWidgetItem([lbl])
+                        child.setData(0, _ROLE_PAGE_ID, p.page_id)
+                        child.setData(0, _ROLE_PDF_PATH, pdf_path)
+                        child.setData(0, _ROLE_SHOW_PAGE_CLOSE, multi_page_file)
                         child.setToolTip(0, f"{Path(pdf_path).name} — {lbl}")
                         child.setFlags(
                             Qt.ItemFlag.ItemIsEnabled
@@ -502,16 +754,6 @@ class FilesPagesPanel(QFrame):
                             0, Qt.CheckState.Checked if p.selected else Qt.CheckState.Unchecked
                         )
                         file_item.addChild(child)
-                        if multi_page_file:
-                            self.tree.setItemWidget(
-                                child,
-                                1,
-                                self._make_close_cell(
-                                    ptip,
-                                    lambda pid=p.page_id: self.page_close_requested.emit(pid),
-                                    self._page_close_btns,
-                                ),
-                            )
                         self._items_by_id[p.page_id] = child
                         child.setSelected(p.page_id == active_page_id)
 
@@ -542,8 +784,8 @@ class FilesPagesPanel(QFrame):
         item = self.tree.itemAt(pos)
         if item is None:
             return
-        pid = item.data(0, Qt.ItemDataRole.UserRole)
-        pdf_path = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        pid = item.data(0, _ROLE_PAGE_ID)
+        pdf_path = item.data(0, _ROLE_PDF_PATH)
         menu = QMenu(self)
         if pid:
             act_pg = menu.addAction(tr(self._lang, "close_page_tip"))
@@ -582,10 +824,8 @@ class FilesPagesPanel(QFrame):
     def _clear_suppressed_click(self) -> None:
         self._suppress_click_pid = None
 
-    def _on_item_clicked(self, item: QTreeWidgetItem, col: int) -> None:
-        if col == 1:
-            return
-        pid = item.data(0, Qt.ItemDataRole.UserRole)
+    def _on_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        pid = item.data(0, _ROLE_PAGE_ID)
         if not pid:
             return
         if self._suppress_click_pid == pid:
@@ -597,7 +837,7 @@ class FilesPagesPanel(QFrame):
     def _on_item_changed(self, item: QTreeWidgetItem, _col: int) -> None:
         if self._building:
             return
-        pid = item.data(0, Qt.ItemDataRole.UserRole)
+        pid = item.data(0, _ROLE_PAGE_ID)
         if not pid:
             return
         checked = item.checkState(0) == Qt.CheckState.Checked

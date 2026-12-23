@@ -340,11 +340,17 @@ def test_sidebar_complete_close_and_cache_eviction(qapp, tmp_path: Path) -> None
     assert pdf1 not in win.canvas._open_docs
     assert len(win._pages) == 3
 
-    # Also verify clicking an actual deferred close button inside QTreeWidget never crashes
+    # Also verify single-column delegate file header row has full 20x20 close button rect
     first_top = win.left_panel.tree.topLevelItem(0)
     assert first_top is not None
-    close_cell = win.left_panel.tree.itemWidget(first_top, 1)
-    assert close_cell is not None
+    assert win.left_panel.tree.columnCount() == 1
+    idx0 = win.left_panel.tree.indexFromItem(first_top, 0)
+    rect0 = win.left_panel.tree.visualRect(idx0)
+    close_rect0 = win.left_panel._delegate.close_button_rect(rect0)
+    assert rect0.height() >= 30
+    assert close_rect0.width() == 20
+    assert close_rect0.height() == 20
+    assert win.left_panel._hit_close_index(close_rect0.center()) == idx0
 
     # 3. Close All & Free Cache
     win._on_close_all_files()
