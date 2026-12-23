@@ -15,8 +15,10 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -291,10 +293,13 @@ class GridAutoScaleDialog(QDialog):
 
 
 class FilesPagesPanel(QFrame):
-    """Left sidebar showing loaded PDFs, pages, scan badges, selection checkboxes, and open-tab dots."""
+    """Left sidebar showing loaded PDFs, pages, scan badges, checkboxes, and full-close buttons."""
 
     page_clicked = Signal(str)  # page_id
     selection_changed = Signal()
+    file_close_requested = Signal(str)  # pdf_path — completely remove PDF & purge RAM cache
+    page_close_requested = Signal(str)  # page_id — completely remove page & purge RAM cache
+    close_all_requested = Signal()  # completely remove all PDFs & purge all RAM caches
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -306,6 +311,8 @@ class FilesPagesPanel(QFrame):
         self._pages: List[PageConfig] = []
         self._pages_by_id: Dict[str, PageConfig] = {}
         self._items_by_id: Dict[str, QTreeWidgetItem] = {}
+        self._file_close_btns: List[QPushButton] = []
+        self._page_close_btns: List[QPushButton] = []
         self._structure_key: Tuple[str, ...] = ()
         self._building = False
         self._suppress_click_pid: Optional[str] = None
@@ -325,20 +332,28 @@ class FilesPagesPanel(QFrame):
         hdr.addWidget(self.lbl_count)
         layout.addLayout(hdr)
 
-        # Tree (persistent items — never destroyed inside itemChanged/itemClicked!)
+        # 2-column tree: Col 0 = stretchable filename/page, Col 1 = right-pinned ✕ close button
         self.tree = QTreeWidget()
+        self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(12)
         self.tree.setRootIsDecorated(False)
         self.tree.setItemsExpandable(False)
         self.tree.setExpandsOnDoubleClick(False)
-        self.tree.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        hdr_view = self.tree.header()
+        hdr_view.setStretchLastSection(False)
+        hdr_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.tree.setColumnWidth(1, 28)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._on_context_menu)
         self.tree.itemClicked.connect(self._on_item_clicked)
         self.tree.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.tree, 1)
 
-        # Bottom Quick Select All / Unselect All buttons (matching right inspector buttons)
+        # Bottom Quick Select All / Unselect All buttons
         sel_row = QHBoxLayout()
         sel_row.setSpacing(6)
         self.btn_all = QPushButton()
@@ -350,6 +365,14 @@ class FilesPagesPanel(QFrame):
         sel_row.addWidget(self.btn_all, 1)
         sel_row.addWidget(self.btn_none, 1)
         layout.addLayout(sel_row)
+
+        # Close All & Free Cache button (completely unloads all PDFs + clears RAM)
+        self.btn_close_all = QPushButton()
+        self.btn_close_all.setObjectName("dangerGhostBtn")
+        self.btn_close_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close_all.setEnabled(False)
+        self.btn_close_all.clicked.connect(self.close_all_requested.emit)
+        layout.addWidget(self.btn_close_all)
 
         # Drop hint footer
         self.lbl_drop = QLabel()
@@ -365,7 +388,15 @@ class FilesPagesPanel(QFrame):
         self.lbl_title.setText(tr(lang, "files_pages"))
         self.btn_all.setText(tr(lang, "select_all"))
         self.btn_none.setText(tr(lang, "select_none"))
+        self.btn_close_all.setText(tr(lang, "close_all_files"))
+        self.btn_close_all.setToolTip(tr(lang, "close_all_tip"))
         self.lbl_drop.setText(tr(lang, "drop_hint"))
+        ftip = tr(lang, "close_file_tip")
+        ptip = tr(lang, "close_page_tip")
+        for b in self._file_close_btns:
+            b.setToolTip(ftip)
+        for b in self._page_close_btns:
+            b.setToolTip(ptip)
 
     @staticmethod
     def _format_page_label(p: PageConfig, open_tab_ids: Set[str]) -> str:
@@ -376,9 +407,33 @@ class FilesPagesPanel(QFrame):
             f"({p.width_mm:.0f}×{p.height_mm:.0f}){scan_tag}"
         )
 
+    def _make_close_cell(
+        self, tooltip: str, on_click, track_list: List[QPushButton]
+    ) -> QWidget:
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        wl = QHBoxLayout(wrap)
+        wl.setContentsMargins(0, 0, 2, 0)
+        wl.setSpacing(0)
+        wl.addStretch()
+        btn = QPushButton("✕")
+        btn.setObjectName("sidebarCloseBtn")
+        btn.setFixedSize(20, 20)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tooltip)
+        # Defer emission to next event-loop tick so QTreeWidget is never mutated inside a child click!
+        btn.clicked.connect(lambda _=False, cb=on_click: QTimer.singleShot(0, cb))
+        wl.addWidget(btn)
+        track_list.append(btn)
+        return wrap
+
     def _update_count_label(self) -> None:
         selected_count = sum(1 for p in self._pages if p.selected)
         self.lbl_count.setText(f"{selected_count} / {len(self._pages)}")
+        has_pages = len(self._pages) > 0
+        self.btn_close_all.setEnabled(has_pages)
+        self.btn_all.setEnabled(has_pages)
+        self.btn_none.setEnabled(has_pages)
 
     def rebuild(
         self,
@@ -404,21 +459,40 @@ class FilesPagesPanel(QFrame):
                 # Loaded file/page set changed: build tree structure fresh
                 self.tree.clear()
                 self._items_by_id.clear()
+                self._file_close_btns.clear()
+                self._page_close_btns.clear()
                 self._structure_key = new_key
 
                 grouped: Dict[str, List[PageConfig]] = {}
                 for p in self._pages:
                     grouped.setdefault(p.pdf_path, []).append(p)
 
+                ftip = tr(self._lang, "close_file_tip")
+                ptip = tr(self._lang, "close_page_tip")
+
                 for pdf_path, file_pages in grouped.items():
-                    file_item = QTreeWidgetItem([Path(pdf_path).name])
+                    file_item = QTreeWidgetItem([Path(pdf_path).name, ""])
+                    file_item.setData(0, Qt.ItemDataRole.UserRole + 1, pdf_path)
                     file_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                     file_item.setToolTip(0, pdf_path)
                     self.tree.addTopLevelItem(file_item)
+                    self.tree.setItemWidget(
+                        file_item,
+                        1,
+                        self._make_close_cell(
+                            ftip,
+                            lambda path=pdf_path: self.file_close_requested.emit(path),
+                            self._file_close_btns,
+                        ),
+                    )
 
+                    multi_page_file = len(file_pages) > 1
                     for p in file_pages:
-                        child = QTreeWidgetItem([self._format_page_label(p, open_tab_ids)])
+                        lbl = self._format_page_label(p, open_tab_ids)
+                        child = QTreeWidgetItem([lbl, ""])
                         child.setData(0, Qt.ItemDataRole.UserRole, p.page_id)
+                        child.setData(0, Qt.ItemDataRole.UserRole + 1, pdf_path)
+                        child.setToolTip(0, f"{Path(pdf_path).name} — {lbl}")
                         child.setFlags(
                             Qt.ItemFlag.ItemIsEnabled
                             | Qt.ItemFlag.ItemIsSelectable
@@ -428,6 +502,16 @@ class FilesPagesPanel(QFrame):
                             0, Qt.CheckState.Checked if p.selected else Qt.CheckState.Unchecked
                         )
                         file_item.addChild(child)
+                        if multi_page_file:
+                            self.tree.setItemWidget(
+                                child,
+                                1,
+                                self._make_close_cell(
+                                    ptip,
+                                    lambda pid=p.page_id: self.page_close_requested.emit(pid),
+                                    self._page_close_btns,
+                                ),
+                            )
                         self._items_by_id[p.page_id] = child
                         child.setSelected(p.page_id == active_page_id)
 
@@ -441,6 +525,7 @@ class FilesPagesPanel(QFrame):
                     new_label = self._format_page_label(p, open_tab_ids)
                     if child.text(0) != new_label:
                         child.setText(0, new_label)
+                        child.setToolTip(0, f"{Path(p.pdf_path).name} — {new_label}")
                     want_state = (
                         Qt.CheckState.Checked if p.selected else Qt.CheckState.Unchecked
                     )
@@ -452,6 +537,30 @@ class FilesPagesPanel(QFrame):
         finally:
             self.tree.blockSignals(False)
             self._building = False
+
+    def _on_context_menu(self, pos) -> None:
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        pid = item.data(0, Qt.ItemDataRole.UserRole)
+        pdf_path = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        menu = QMenu(self)
+        if pid:
+            act_pg = menu.addAction(tr(self._lang, "close_page_tip"))
+            act_pg.triggered.connect(
+                lambda _=False, p_id=pid: QTimer.singleShot(
+                    0, lambda: self.page_close_requested.emit(p_id)
+                )
+            )
+        if pdf_path:
+            act_file = menu.addAction(tr(self._lang, "close_file_tip"))
+            act_file.triggered.connect(
+                lambda _=False, f_path=pdf_path: QTimer.singleShot(
+                    0, lambda: self.file_close_requested.emit(f_path)
+                )
+            )
+        if not menu.isEmpty():
+            menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def _set_all_selected(self, value: bool) -> None:
         self._building = True
@@ -473,7 +582,9 @@ class FilesPagesPanel(QFrame):
     def _clear_suppressed_click(self) -> None:
         self._suppress_click_pid = None
 
-    def _on_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+    def _on_item_clicked(self, item: QTreeWidgetItem, col: int) -> None:
+        if col == 1:
+            return
         pid = item.data(0, Qt.ItemDataRole.UserRole)
         if not pid:
             return

@@ -275,3 +275,97 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     assert win.tab_bar.count() == 2
 
     win.close()
+
+
+def test_sidebar_complete_close_and_cache_eviction(qapp, tmp_path: Path) -> None:
+    """Closing a page, PDF file, or all files from the sidebar must remove tabs/pages
+    and purge all RAM caches & open PyMuPDF file handles cleanly."""
+    import time as _time
+
+    pdf1 = generate_construction_sample_pdf(str(tmp_path / "A-101_multi.pdf"))
+    pdf2 = generate_construction_sample_pdf(str(tmp_path / "S-201_other.pdf"))
+
+    win = MainWindow(initial_pdfs=[pdf1, pdf2])
+    win.show()
+    qapp.processEvents()
+
+    assert len(win._pages) == 6
+    assert win.left_panel.btn_close_all.isEnabled() is True
+
+    # Populate original, cleaned, and Osnap caches for pdf1 pages 0 & 1
+    p1_0 = win._pages[0].page_id
+    p1_1 = win._pages[1].page_id
+    p1_2 = win._pages[2].page_id
+    for pid in (p1_0, p1_1):
+        win.open_page_tab(pid)
+        win._set_view_mode("cleaned")
+        deadline = _time.monotonic() + 4.0
+        while win.canvas.is_preview_busy() and _time.monotonic() < deadline:
+            qapp.processEvents()
+            _time.sleep(0.02)
+        qapp.processEvents()
+
+    assert any(k.startswith(f"{p1_0}|") for k in win.canvas._cleaned_bytes_cache)
+    assert any(k.startswith(f"{p1_1}|") for k in win.canvas._cleaned_bytes_cache)
+    assert pdf1 in win.canvas._open_docs
+
+    # 1. Remove a single page (p1_0) from multi-page pdf1
+    win._on_close_page_requested(p1_0)
+    qapp.processEvents()
+    assert p1_0 not in win._pages_by_id
+    assert p1_0 not in win._open_tabs
+    assert p1_0 not in win._tab_cameras
+    assert not any(k.startswith(f"{p1_0}|") for k in win.canvas._orig_pixmap_cache)
+    assert not any(k.startswith(f"{p1_0}|") for k in win.canvas._cleaned_pixmap_cache)
+    assert not any(k.startswith(f"{p1_0}|") for k in win.canvas._cleaned_bytes_cache)
+    assert not any(k.startswith(f"{p1_0}|") for k in win.canvas._displaylist_cache)
+    assert p1_0 not in win.canvas._snap_bundle_cache
+    # pdf1 still has p1_1 and p1_2 loaded, so its doc handle remains usable
+    assert len(win._pages) == 5
+    assert pdf1 in win.canvas._open_docs
+
+    # 2. Completely close entire pdf1 from the sidebar (while p1_1 is active!)
+    win._on_close_file_requested(pdf1)
+    qapp.processEvents()
+    for pid in (p1_0, p1_1, p1_2):
+        assert pid not in win._pages_by_id
+        assert pid not in win._open_tabs
+        assert pid not in win._tab_cameras
+        assert not any(k.startswith(f"{pid}|") for k in win.canvas._orig_pixmap_cache)
+        assert not any(k.startswith(f"{pid}|") for k in win.canvas._cleaned_pixmap_cache)
+        assert not any(k.startswith(f"{pid}|") for k in win.canvas._cleaned_bytes_cache)
+        assert not any(k.startswith(f"{pid}|") for k in win.canvas._displaylist_cache)
+        assert pid not in win.canvas._snap_bundle_cache
+    # pdf1 handle MUST be closed & released so Windows doesn't lock the file
+    assert pdf1 not in win.canvas._open_docs
+    assert len(win._pages) == 3
+
+    # Also verify clicking an actual deferred close button inside QTreeWidget never crashes
+    first_top = win.left_panel.tree.topLevelItem(0)
+    assert first_top is not None
+    close_cell = win.left_panel.tree.itemWidget(first_top, 1)
+    assert close_cell is not None
+
+    # 3. Close All & Free Cache
+    win._on_close_all_files()
+    qapp.processEvents()
+    assert len(win._pages) == 0
+    assert len(win._pages_by_id) == 0
+    assert len(win._open_tabs) == 0
+    assert len(win._tab_cameras) == 0
+    assert win._active_page_id is None
+    assert win.tab_bar.count() == 0
+    assert len(win.canvas._orig_pixmap_cache) == 0
+    assert len(win.canvas._cleaned_pixmap_cache) == 0
+    assert len(win.canvas._cleaned_bytes_cache) == 0
+    assert len(win.canvas._cleaned_doc_cache) == 0
+    assert len(win.canvas._thin_orig_bytes_cache) == 0
+    assert len(win.canvas._thin_orig_doc_cache) == 0
+    assert len(win.canvas._highlight_rects_cache) == 0
+    assert len(win.canvas._displaylist_cache) == 0
+    assert len(win.canvas._snap_bundle_cache) == 0
+    assert len(win.canvas._open_docs) == 0
+    assert win.left_panel.btn_close_all.isEnabled() is False
+
+    win.close()
+

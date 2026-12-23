@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
@@ -315,6 +315,9 @@ class MainWindow(QMainWindow):
         self.left_panel = FilesPagesPanel()
         self.left_panel.page_clicked.connect(self.open_page_tab)
         self.left_panel.selection_changed.connect(self._on_selection_changed)
+        self.left_panel.file_close_requested.connect(self._on_close_file_requested)
+        self.left_panel.page_close_requested.connect(self._on_close_page_requested)
+        self.left_panel.close_all_requested.connect(self._on_close_all_files)
         self.main_splitter.addWidget(self.left_panel)
 
         # Center Workspace: Multi-Tab Bar + Canvas + Floating HUD Bar
@@ -953,6 +956,71 @@ class MainWindow(QMainWindow):
             self.inspector.bind_page(None)
             self._rebuild_sidebar()
             self._update_active_page_readouts()
+
+    def _remove_pages(self, page_ids: Sequence[str], status_msg: str) -> None:
+        """Completely remove pages from workspace, close their tabs, and purge all RAM/file caches."""
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return
+        pid_set = {pid for pid in page_ids if pid in self._pages_by_id}
+        if not pid_set:
+            return
+
+        affected_paths = {self._pages_by_id[pid].pdf_path for pid in pid_set}
+        was_active = self._active_page_id in pid_set
+        prev_tab_idx = 0
+        if was_active and self._active_page_id in self._open_tabs:
+            prev_tab_idx = self._open_tabs.index(self._active_page_id)
+
+        self._pages = [p for p in self._pages if p.page_id not in pid_set]
+        for pid in pid_set:
+            self._pages_by_id.pop(pid, None)
+            self._tab_cameras.pop(pid, None)
+        self._open_tabs = [pid for pid in self._open_tabs if pid not in pid_set]
+
+        remaining_paths = {p.pdf_path for p in self._pages}
+        paths_to_close = [p for p in affected_paths if p not in remaining_paths]
+
+        # Clear active page reference BEFORE evicting/switching so removed camera is never re-saved
+        if was_active:
+            self._active_page_id = None
+
+        self.canvas.evict_pages_cache(list(pid_set), close_pdf_paths=paths_to_close)
+        self._rebuild_tab_bar()
+
+        if was_active:
+            if self._open_tabs:
+                next_idx = min(prev_tab_idx, len(self._open_tabs) - 1)
+                self.open_page_tab(self._open_tabs[next_idx])
+            else:
+                self.canvas.set_page(None)
+                self.inspector.bind_page(None)
+                self.inspector.set_pick_active(False)
+                self._rebuild_sidebar()
+                self._update_active_page_readouts()
+        else:
+            self._rebuild_sidebar()
+            self._update_active_page_readouts()
+
+        self._update_export_count()
+        self.lbl_status.setText(status_msg)
+
+    def _on_close_file_requested(self, pdf_path: str) -> None:
+        pids = [p.page_id for p in self._pages if p.pdf_path == pdf_path]
+        if not pids:
+            return
+        msg = tr(self._lang, "status_closed_file", name=Path(pdf_path).name)
+        self._remove_pages(pids, msg)
+
+    def _on_close_page_requested(self, page_id: str) -> None:
+        if page_id not in self._pages_by_id:
+            return
+        self._remove_pages([page_id], tr(self._lang, "status_closed_page"))
+
+    def _on_close_all_files(self) -> None:
+        if not self._pages:
+            return
+        pids = [p.page_id for p in self._pages]
+        self._remove_pages(pids, tr(self._lang, "status_closed_all"))
 
     def _show_add_tab_menu(self) -> None:
         menu = QMenu(self)

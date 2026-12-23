@@ -10,11 +10,12 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import pymupdf as fitz
 from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
@@ -521,6 +522,72 @@ class PdfPreviewCanvas(QWidget):
             except Exception:
                 pass
         self._cleaned_doc_cache.clear()
+        self._orig_pixmap_cache.clear()
+        self._cleaned_pixmap_cache.clear()
+        self._cleaned_bytes_cache.clear()
+        self._thin_orig_bytes_cache.clear()
+        self._highlight_rects_cache.clear()
+        gc.collect()
+
+    def evict_pages_cache(
+        self,
+        page_ids: Sequence[str],
+        close_pdf_paths: Sequence[str] = (),
+    ) -> None:
+        """Immediately free ALL RAM caches & OS file handles for removed pages/PDFs."""
+        pid_set = set(page_ids)
+        if not pid_set and not close_pdf_paths:
+            return
+
+        if self._page is not None and self._page.page_id in pid_set:
+            self._cancel_inflight_preview(revert_mode=False)
+            self._cancel_inflight_snap()
+            self._clear_hq_tile()
+            self._loupe_hq_image = None
+            self._grid_overlay = None
+            self._cached_highlight_rects = []
+            self.cancel_pick_mode(emit=False)
+
+        prefixes = tuple(f"{pid}|" for pid in pid_set)
+        if prefixes:
+            for cache in (
+                self._orig_pixmap_cache,
+                self._cleaned_pixmap_cache,
+                self._cleaned_bytes_cache,
+                self._thin_orig_bytes_cache,
+                self._highlight_rects_cache,
+            ):
+                for k in [k for k in cache.keys() if k.startswith(prefixes)]:
+                    del cache[k]
+
+            for k in [
+                k
+                for k in self._displaylist_cache.keys()
+                if any(p in k for p in prefixes)
+            ]:
+                del self._displaylist_cache[k]
+
+            for doc_cache in (self._cleaned_doc_cache, self._thin_orig_doc_cache):
+                for k in [k for k in doc_cache.keys() if k.startswith(prefixes)]:
+                    doc = doc_cache.pop(k, None)
+                    if doc is not None:
+                        try:
+                            doc.close()
+                        except Exception:
+                            pass
+
+            for pid in pid_set:
+                self._snap_bundle_cache.pop(pid, None)
+
+        for pdf_path in close_pdf_paths:
+            doc = self._open_docs.pop(pdf_path, None)
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
+
+        gc.collect()
 
     def set_dark_theme(self, dark: bool) -> None:
         self._dark_theme = dark

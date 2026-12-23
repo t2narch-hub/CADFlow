@@ -346,6 +346,43 @@ def build_stylesheet(dark: bool = False) -> str:
         color: {p['primary_fg']};
         border: 1px solid {p['primary']};
     }}
+    QPushButton#sidebarCloseBtn {{
+        background-color: transparent;
+        color: {p['muted']};
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 0px;
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    QPushButton#sidebarCloseBtn:hover {{
+        background-color: {'rgba(239, 68, 68, 0.22)' if dark else '#fee2e2'};
+        color: {'#f87171' if dark else '#dc2626'};
+        border: 1px solid {'rgba(248, 113, 113, 0.55)' if dark else '#fca5a5'};
+    }}
+    QPushButton#sidebarCloseBtn:pressed {{
+        background-color: #dc2626;
+        color: #ffffff;
+        border: 1px solid #dc2626;
+    }}
+    QPushButton#dangerGhostBtn {{
+        background-color: transparent;
+        color: {p['muted']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
+        padding: 5px 10px;
+        font-weight: 500;
+    }}
+    QPushButton#dangerGhostBtn:hover {{
+        background-color: {'rgba(239, 68, 68, 0.16)' if dark else '#fef2f2'};
+        color: {'#f87171' if dark else '#dc2626'};
+        border-color: {'rgba(248, 113, 113, 0.50)' if dark else '#fca5a5'};
+    }}
+    QPushButton#dangerGhostBtn:disabled {{
+        background-color: transparent;
+        color: {p['muted']};
+        border-color: {p['border']};
+    }}
     QSplitter::handle {{
         background-color: {p['border']};
     }}
