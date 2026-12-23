@@ -168,3 +168,9 @@ CADFlow/
     ├── test_updater.py                   # Auto-Updater manifest & SHA-256 verification tests
     └── test_ui_smoke.py                  # Headless PySide6 UI, multi-tab, Ortho & cache tests
 ```
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
