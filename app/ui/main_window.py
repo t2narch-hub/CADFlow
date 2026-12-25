@@ -213,9 +213,10 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self) -> None:
         root = QWidget()
+        root.setObjectName("studioRoot")
         root_layout = QVBoxLayout(root)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
+        root_layout.setContentsMargins(8, 8, 8, 8)
+        root_layout.setSpacing(8)
 
         # ---- TOP STUDIO HEADER BAR ----
         header = QFrame()
@@ -303,14 +304,14 @@ class MainWindow(QMainWindow):
         # ---- MAIN 3-PANEL BODY (RESIZABLE LEFT SIDEBAR VIA QSPLITTER) ----
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
+        body.setSpacing(8)
 
         self._ui_settings = QSettings("CADFlowAEC", "CADFlow")
         saved_left_w = max(210, min(600, int(self._ui_settings.value("ui/left_sidebar_width", 272))))
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.main_splitter.setChildrenCollapsible(False)
-        self.main_splitter.setHandleWidth(5)
+        self.main_splitter.setHandleWidth(8)
 
         # Left Sidebar (resizable by dragging splitter handle)
         self.left_panel = FilesPagesPanel()
@@ -321,10 +322,11 @@ class MainWindow(QMainWindow):
         self.left_panel.close_all_requested.connect(self._on_close_all_files)
         self.main_splitter.addWidget(self.left_panel)
 
-        # Center Workspace: Multi-Tab Bar + Canvas + Floating HUD Bar
-        center = QWidget()
+        # Center Workspace: Unified 12px Rounded Card (Multi-Tab Bar + Banner + Canvas + HUD Bar)
+        center = QFrame()
+        center.setObjectName("centerWorkspace")
         center_layout = QVBoxLayout(center)
-        center_layout.setContentsMargins(0, 0, 0, 0)
+        center_layout.setContentsMargins(1, 1, 1, 1)
         center_layout.setSpacing(0)
 
         # Multi-tab bar strip
@@ -332,7 +334,7 @@ class MainWindow(QMainWindow):
         tab_strip.setObjectName("tabStripBar")
         tab_strip.setFixedHeight(40)
         tl = QHBoxLayout(tab_strip)
-        tl.setContentsMargins(4, 0, 8, 0)
+        tl.setContentsMargins(6, 0, 8, 0)
         tl.setSpacing(4)
 
         self.tab_bar = QTabBar()
@@ -356,7 +358,7 @@ class MainWindow(QMainWindow):
 
         # Top info banner (Pick 2 points / Scan warning / Hatch count)
         self.banner_frame = QFrame()
-        self.banner_frame.setObjectName("topHeader")
+        self.banner_frame.setObjectName("canvasBanner")
         bl = QHBoxLayout(self.banner_frame)
         bl.setContentsMargins(12, 5, 12, 5)
         bl.setSpacing(8)
@@ -396,59 +398,68 @@ class MainWindow(QMainWindow):
         self.canvas.resized.connect(self.progress_pill.reposition)
         center_layout.addWidget(self.canvas, 1)
 
-        # Bottom Canvas HUD Strip (Sheet Info / Preview DPI / Unified Zoom Stepper / Fit)
+        # Bottom Canvas HUD Strip (Sheet Info / Unified 30px DPI + Zoom Stepper + Fit)
         hud_bar = QFrame()
-        hud_bar.setObjectName("statusBarFrame")
-        hud_bar.setFixedHeight(40)
+        hud_bar.setObjectName("hudBar")
+        hud_bar.setFixedHeight(42)
         hudl = QHBoxLayout(hud_bar)
-        hudl.setContentsMargins(12, 4, 12, 4)
+        hudl.setContentsMargins(12, 0, 12, 0)
         hudl.setSpacing(8)
 
         self.lbl_sheet_info = QLabel("—")
         self.lbl_sheet_info.setStyleSheet("font-family: Consolas, monospace;")
-        hudl.addWidget(self.lbl_sheet_info)
+        hudl.addWidget(self.lbl_sheet_info, 0, Qt.AlignmentFlag.AlignVCenter)
         hudl.addStretch()
 
         self.combo_dpi = QComboBox()
-        self.combo_dpi.setFixedHeight(28)
-        self.combo_dpi.setFixedWidth(96)
+        self.combo_dpi.setObjectName("hudCombo")
+        self.combo_dpi.setFixedHeight(30)
+        self.combo_dpi.setFixedWidth(100)
+        self.combo_dpi.setCursor(Qt.CursorShape.PointingHandCursor)
         for dpi in (150, 300, 450):
             self.combo_dpi.addItem(f"{dpi} DPI", dpi)
         self.combo_dpi.setCurrentIndex(1)  # Default 300 DPI
         self.combo_dpi.currentIndexChanged.connect(self._on_dpi_changed)
-        hudl.addWidget(self.combo_dpi)
+        hudl.addWidget(self.combo_dpi, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        # Crisp unified Zoom Stepper (- | 100% | +)
-        zoom_box = QFrame()
-        zoom_box.setObjectName("stepperBox")
-        zoom_box.setFixedHeight(28)
-        zl = QHBoxLayout(zoom_box)
+        # Crisp unified Zoom Stepper (- | 100% | +), exact 30px height matching DPI & Fit
+        self.zoom_box = QFrame()
+        self.zoom_box.setObjectName("stepperBox")
+        self.zoom_box.setFixedHeight(30)
+        zl = QHBoxLayout(self.zoom_box)
         zl.setContentsMargins(0, 0, 0, 0)
         zl.setSpacing(0)
 
         btn_zout = QPushButton("−")
         btn_zout.setObjectName("stepLeftBtn")
-        btn_zout.setFixedSize(28, 26)
+        btn_zout.setFixedSize(28, 28)
+        btn_zout.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_zout.clicked.connect(lambda: self.canvas.zoom_by(1 / 1.25))
 
         self.lbl_zoom = QLabel("100%")
-        self.lbl_zoom.setStyleSheet("font-family: Consolas, monospace; min-width: 50px;")
+        self.lbl_zoom.setStyleSheet(
+            "font-family: Consolas, monospace; font-weight: 600; min-width: 52px;"
+        )
         self.lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         btn_zin = QPushButton("+")
         btn_zin.setObjectName("stepRightBtn")
-        btn_zin.setFixedSize(28, 26)
+        btn_zin.setFixedSize(28, 28)
+        btn_zin.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_zin.clicked.connect(lambda: self.canvas.zoom_by(1.25))
 
         zl.addWidget(btn_zout)
         zl.addWidget(self.lbl_zoom)
         zl.addWidget(btn_zin)
-        hudl.addWidget(zoom_box)
+        hudl.addWidget(self.zoom_box, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_fit = QPushButton()
-        self.btn_fit.setFixedHeight(28)
+        self.btn_fit.setObjectName("hudBtn")
+        self.btn_fit.setFixedHeight(30)
+        self.btn_fit.setMinimumWidth(48)
+        self.btn_fit.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_fit.clicked.connect(self.canvas.fit_to_view)
-        hudl.addWidget(self.btn_fit)
+        hudl.addWidget(self.btn_fit, 0, Qt.AlignmentFlag.AlignVCenter)
         center_layout.addWidget(hud_bar)
 
         self.main_splitter.addWidget(center)
@@ -475,7 +486,7 @@ class MainWindow(QMainWindow):
         # ---- BOTTOM STATUS BAR (AUTHOR CREDIT + SYNCED EMERALD PROGRESS BAR) ----
         status = QFrame()
         status.setObjectName("statusBarFrame")
-        status.setFixedHeight(30)
+        status.setFixedHeight(32)
         stl = QHBoxLayout(status)
         stl.setContentsMargins(12, 2, 12, 2)
         stl.setSpacing(8)

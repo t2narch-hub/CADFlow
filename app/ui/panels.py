@@ -877,7 +877,7 @@ class InspectorPanel(QFrame):
         self._output_dir: Optional[str] = saved_dir if (saved_dir and Path(saved_dir).is_dir()) else None
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(1, 1, 1, 1)
         outer.setSpacing(0)
 
         self.scroll = QScrollArea()
@@ -1022,6 +1022,7 @@ class InspectorPanel(QFrame):
         self.lbl_preset = QLabel()
         self.lbl_preset.setObjectName("mutedLabel")
         self.combo_scale = QComboBox()
+        self.combo_scale.setFixedHeight(32)
         for s in STANDARD_SCALES:
             self.combo_scale.addItem(f"1 : {int(s)}", s)
         self.combo_scale.addItem("Custom", None)

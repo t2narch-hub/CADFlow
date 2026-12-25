@@ -259,6 +259,15 @@ def test_main_window_multitab_and_preview_modes(qapp, tmp_path: Path) -> None:
     qapp.processEvents()
     assert win.inspector.scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
     assert win.inspector.scroll.horizontalScrollBar().isVisible() is False
+    # Verify bottom HUD controls (300 DPI combo, zoom stepper, Fit) share exact 30px height & center Y
+    assert win.combo_dpi.height() == 30
+    assert win.zoom_box.height() == 30
+    assert win.btn_fit.height() == 30
+    cy_dpi = win.combo_dpi.geometry().center().y()
+    cy_zoom = win.zoom_box.geometry().center().y()
+    cy_fit = win.btn_fit.geometry().center().y()
+    assert abs(cy_dpi - cy_zoom) <= 1
+    assert abs(cy_dpi - cy_fit) <= 1
 
     # Test EN <-> VI language toggle & Light <-> Dark Grey theme toggle
     win._toggle_lang()

@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QPalette
 
 # Approved palette: Engineering Blue (#2f75c3 / #3b84d4) + Light default & Soft Architectural Dark Grey
 LIGHT_PALETTE = {
+    "gutter": "#dde3ec",
     "bg": "#f3f4f6",
     "sidebar": "#ffffff",
     "content": "#e8ecf1",
@@ -27,6 +28,7 @@ LIGHT_PALETTE = {
 }
 
 DARK_PALETTE = {
+    "gutter": "#22252a",
     "bg": "#2c2f34",
     "sidebar": "#33373d",
     "content": "#26292e",
@@ -81,7 +83,7 @@ def build_palette(dark: bool = False) -> QPalette:
 
 
 def build_stylesheet(dark: bool = False) -> str:
-    """Build unified-radius QSS (12px cards, 8px controls/tabs, 6px badges/checks)."""
+    """Build unified-radius QSS (12px floating panels/cards, 8px controls/tabs, 6px badges/checks)."""
     p = DARK_PALETTE if dark else LIGHT_PALETTE
     check_svg = _qss_url("check_white.svg")
     chevron_svg = _qss_url("chevron_down_dark.svg" if dark else "chevron_down_light.svg")
@@ -98,25 +100,53 @@ def build_stylesheet(dark: bool = False) -> str:
         color: {p['fg']};
         font-size: 12px;
     }}
+    QWidget#studioRoot {{
+        background-color: {p['gutter']};
+    }}
+    /* Unified 12px Floating Studio Panels */
     QFrame#topHeader {{
         background-color: {p['sidebar']};
-        border-bottom: 1px solid {p['border']};
+        border: 1px solid {p['border']};
+        border-radius: 12px;
     }}
     QFrame#leftSidebar {{
         background-color: {p['sidebar']};
-        border-right: 1px solid {p['border']};
+        border: 1px solid {p['border']};
+        border-radius: 12px;
+    }}
+    QFrame#centerWorkspace {{
+        background-color: {p['content']};
+        border: 1px solid {p['border']};
+        border-radius: 12px;
     }}
     QFrame#rightInspector {{
         background-color: {p['sidebar']};
-        border-left: 1px solid {p['border']};
+        border: 1px solid {p['border']};
+        border-radius: 12px;
     }}
     QFrame#tabStripBar {{
         background-color: {p['sidebar']};
+        border: none;
         border-bottom: 1px solid {p['border']};
+        border-top-left-radius: 11px;
+        border-top-right-radius: 11px;
+    }}
+    QFrame#canvasBanner {{
+        background-color: {p['sidebar']};
+        border: none;
+        border-bottom: 1px solid {p['border']};
+    }}
+    QFrame#hudBar {{
+        background-color: {p['sidebar']};
+        border: none;
+        border-top: 1px solid {p['border']};
+        border-bottom-left-radius: 11px;
+        border-bottom-right-radius: 11px;
     }}
     QFrame#statusBarFrame {{
         background-color: {p['sidebar']};
-        border-top: 1px solid {p['border']};
+        border: 1px solid {p['border']};
+        border-radius: 10px;
     }}
     /* Unified 12px Card Radius */
     QFrame#inspectorCard {{
@@ -136,13 +166,15 @@ def build_stylesheet(dark: bool = False) -> str:
         border-radius: 8px;
     }}
     QScrollArea, QScrollArea > QWidget > QWidget, QWidget#scrollBody {{
-        background-color: {p['sidebar']};
+        background-color: transparent;
         border: none;
     }}
     QFrame#inspectorFooter {{
         background-color: {p['sidebar']};
         border: none;
         border-top: 1px solid {p['border']};
+        border-bottom-left-radius: 11px;
+        border-bottom-right-radius: 11px;
     }}
     QWidget#colorRowWidget {{
         background-color: transparent;
@@ -363,13 +395,46 @@ def build_stylesheet(dark: bool = False) -> str:
         border-color: {p['border']};
     }}
     QSplitter::handle {{
-        background-color: {p['border']};
+        background-color: transparent;
     }}
     QSplitter::handle:hover {{
         background-color: {p['primary']};
+        border-radius: 3px;
+        margin: 28px 2px;
     }}
-    /* Unified 8px Inputs & Dropdowns with Crisp SVG Chevron */
-    QComboBox, QLineEdit {{
+    /* Unified 8px Inputs & Dropdowns with Crisp SVG Chevron (Zero Double-Margin Clipping) */
+    QComboBox {{
+        background-color: {p['input']};
+        color: {p['fg']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
+        padding: 0px 4px 0px 10px;
+        min-height: 28px;
+    }}
+    QComboBox:hover {{
+        background-color: {p['secondary']};
+        border-color: {p['primary']};
+    }}
+    QComboBox#hudCombo {{
+        font-family: Consolas, monospace;
+        font-weight: 600;
+        padding: 0px 4px 0px 10px;
+        min-height: 28px;
+        max-height: 28px;
+    }}
+    QPushButton#hudBtn {{
+        background-color: {p['input']};
+        color: {p['fg']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
+        padding: 0px 12px;
+        font-weight: 500;
+    }}
+    QPushButton#hudBtn:hover {{
+        background-color: {p['secondary']};
+        border-color: {p['primary']};
+    }}
+    QLineEdit {{
         background-color: {p['input']};
         color: {p['fg']};
         border: 1px solid {p['border']};
@@ -382,9 +447,10 @@ def build_stylesheet(dark: bool = False) -> str:
     }}
     QComboBox::drop-down {{
         subcontrol-origin: padding;
-        subcontrol-position: top right;
-        width: 22px;
+        subcontrol-position: center right;
+        width: 20px;
         border: none;
+        background: transparent;
     }}
     QComboBox::down-arrow {{
         image: url("{chevron_svg}");
